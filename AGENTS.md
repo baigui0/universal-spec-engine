@@ -1,0 +1,133 @@
+# AGENTS.md — `universal-spec-engine` Repository Contract
+
+This document is the permanent engineering contract for all steps (1A, 1B, 1C, 1D, 1E, 2, 3, 4) of `universal-spec-engine`. Every future session must follow these rules without exception.
+
+---
+
+## 1. Single-Repo Architecture Map
+
+All code lives inside this single unified repository root. Never create nested duplicate project folders, side projects, or scattered helper files.
+
+```text
+universal-spec-engine/
+├── package.json              # Node >=22.0.0 ESM package manifest & scripts
+├── tsconfig.json             # Strict NodeNext TypeScript configuration
+├── AGENTS.md                 # This permanent repository contract
+├── scripts/
+│   └── static-audit.mjs      # Zero-dependency static hygiene gate
+├── src/
+│   ├── version.ts            # Engine name & version constants
+│   ├── index.ts              # MCP server entrypoint (stdio transport)
+│   ├── core/                 # Domain models, state machines, storage, security guards
+│   ├── adapters/             # External API / HTTPS allowlisted clients
+│   └── tools/                # MCP tool definitions & handlers
+├── tests/                    # Vitest test suites
+└── dist/                     # Compiled JS output (gitignored / build artifact)
+```
+
+---
+
+## 2. Hard Anti-Shortcut Bans
+
+The following are strictly prohibited in `src/` and enforced by `npm run audit:static` and `npm run typecheck`:
+
+1. **No `any` types:** never use `: any`, `as any`, `<any>`, or `, any>` anywhere in `src/`.
+2. **No type-suppression comments:** never use `@ts-ignore` or `@ts-expect-error`.
+3. **No deferred work markers:** never leave `TODO`, `FIXME`, or `HACK` in `src/`.
+4. **No `console.log` in `src/`:** MCP stdio transport uses `stdout` exclusively for JSON-RPC frames. All diagnostic output must go to `stderr` (`process.stderr.write` or `console.error`).
+5. **No mock or fake data in `src/`:** production source code must never return stubbed, hardcoded, or simulated data in place of real logic.
+6. **No empty `catch` blocks:** every `catch` block must handle, wrap, log to `stderr`, or rethrow the error explicitly.
+7. **No unapproved dependencies:** only `@modelcontextprotocol/server` and `zod` in `dependencies`, and `typescript`, `tsx`, `@types/node`, `vitest` in `devDependencies`. Never install legacy `@modelcontextprotocol/sdk` v1 or `@modelcontextprotocol/server-legacy`.
+
+---
+
+## 3. Mandatory Security Rubric
+
+All future modules must enforce these security invariants:
+
+1. **Schema Validation (Zod v4):** validate every MCP tool input, persisted JSON read from disk, and external API response using `zod` v4 schemas (`z.object(...)`, `.safeParse()` / `.parse()`).
+2. **SSRF-Safe HTTPS Client:**
+   - HTTPS-only (`https:`), rejecting `http:`, `file:`, private/loopback/link-local IPs, and non-allowlisted hostnames.
+   - Manual redirect handling (`redirect: "manual"`), re-validating any redirect target against the allowlist.
+   - Double-capped response streams: enforce both raw encoded byte limits and decoded byte limits.
+   - Overall request deadline (`AbortSignal.timeout` / `AbortController`) and bounded concurrency cap.
+3. **Filesystem & Identifier Guards:**
+   - Strict UUIDv4 validation for all entity/session/spec IDs before path construction.
+   - Resolved-path traversal guard (`path.resolve` + prefix check against base directory) on every filesystem read/write.
+4. **Stdio Hygiene:**
+   - Never write non-JSON-RPC bytes to `stdout`; all diagnostics go to `stderr`.
+
+---
+
+## 4. Stop Condition
+
+If any install, `typecheck`, `build`, `test`, or `audit:static` command fails **3 consecutive times** on the same issue:
+- **STOP immediately.**
+- Report the exact root cause and verbatim terminal output.
+- **NEVER** weaken `tsconfig.json` strictness, disable `static-audit.mjs` rules, or bypass verification checks.
+
+---
+
+## 5. Verified SDK Signatures (Phase 0)
+
+Verified directly against installed `node_modules/@modelcontextprotocol/server` (`v2.6.0`) and `node_modules/zod` (`v4.6.7`):
+
+### `@modelcontextprotocol/server` (`2.6.0`)
+- **Server class import:**
+  ```ts
+  import {
+    McpServer,
+    type McpServerOptions,
+    type CallToolResult,
+    type RegisteredTool,
+    type ToolCallback,
+    type ServerContext,
+    type McpServerFactory
+  } from "@modelcontextprotocol/server";
+  ```
+- **Constructor:**
+  ```ts
+  new McpServer(serverInfo: Implementation, options?: McpServerOptions)
+  // Example: new McpServer({ name: ENGINE_NAME, version: ENGINE_VERSION }, { capabilities: { tools: {} } })
+  ```
+- **Stdio transport imports (`@modelcontextprotocol/server/stdio`):**
+  ```ts
+  import {
+    StdioServerTransport,
+    serveStdio,
+    type ServeStdioOptions,
+    type StdioServerHandle
+  } from "@modelcontextprotocol/server/stdio";
+  ```
+  - `new StdioServerTransport(_stdin?: Readable, _stdout?: Writable, options?: { maxBufferSize?: number })`
+  - `await server.connect(transport)`
+  - `serveStdio(factory: McpServerFactory, options?: ServeStdioOptions): StdioServerHandle`
+- **Tool registration (`McpServer.prototype.registerTool`):**
+  - Preferred `StandardSchemaWithJSON` overload (raw `ZodRawShape` overload is `@deprecated` — always wrap with `z.object({...})`):
+    ```ts
+    server.registerTool<
+      OutputArgs extends StandardSchemaWithJSON,
+      InputArgs extends StandardSchemaWithJSON | undefined = undefined
+    >(
+      name: string,
+      config: {
+        title?: string;
+        description?: string;
+        inputSchema?: InputArgs;
+        outputSchema?: OutputArgs;
+        annotations?: ToolAnnotations;
+        icons?: Icon[];
+        scopeChallenge?: ScopeChallengeHandler;
+        _meta?: Record<string, unknown>;
+      },
+      cb: ToolCallback<InputArgs> | ToolCallback<InputArgs, OutputArgs>
+    ): RegisteredTool
+    ```
+
+### `zod` (`4.6.7`)
+- **Import:**
+  ```ts
+  import { z } from "zod";
+  // or: import * as z from "zod/v4";
+  ```
+- `zod` v4 implements `StandardSchemaWithJSON` natively, so `z.object({...})` schemas pass directly to `McpServer.prototype.registerTool` without wrappers.

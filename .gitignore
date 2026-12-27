@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.spec-engine/
+*.tgz
+coverage/
+.env
+.env.*
+.DS_Store
+Thumbs.db

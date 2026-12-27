@@ -1,0 +1,63 @@
+{
+  "name": "universal-spec-engine",
+  "version": "1.0.0",
+  "description": "Hardened, deterministic MCP architecture & spec-driven verification engine across 8 software categories.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/baigui0/universal-spec-engine.git"
+  },
+  "homepage": "https://github.com/baigui0/universal-spec-engine#readme",
+  "bugs": {
+    "url": "https://github.com/baigui0/universal-spec-engine/issues"
+  },
+  "type": "module",
+  "bin": {
+    "universal-spec-engine": "./dist/index.js"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "spec-driven-development",
+    "ears",
+    "ai-coding-agent",
+    "architecture",
+    "drift-detection",
+    "openapi",
+    "typescript"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "test:live": "tsx scripts/live-smoke.ts",
+    "test:live:tier2": "tsx scripts/live-smoke-tier2.ts",
+    "test:live:docs": "tsx scripts/live-smoke-docs.ts",
+    "audit:static": "node scripts/static-audit.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build && npm run audit:static && npm test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
