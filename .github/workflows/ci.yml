@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Verify locked runtime dependencies
+        run: |
+          node --input-type=module - <<'EOF'
+          import { readFileSync } from "node:fs";
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          const keys = Object.keys(pkg.dependencies ?? {}).sort();
+          const expected = ["@modelcontextprotocol/server", "zod"];
+          if (JSON.stringify(keys) !== JSON.stringify(expected)) {
+            console.error("Runtime dependency check failed. Expected:", expected, "Actual:", keys);
+            process.exit(1);
+          }
+          console.log("Verified runtime dependencies:", keys.join(", "));
+          EOF
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Static audit
+        run: npm run audit:static
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Verify release tarball contents
+        run: |
+          npm pack --dry-run --json | node --input-type=module - <<'EOF'
+          import { readFileSync } from "node:fs";
+          const raw = readFileSync(0, "utf8");
+          const parsed = JSON.parse(raw);
+          const files = (parsed[0]?.files ?? []).map((f) => f.path);
+
+          const required = [
+            "package.json",
+            "LICENSE",
+            "README.md",
+            "dist/index.js",
+            "dist/server.js",
+            "dist/core/data-dir.js"
+          ];
+          for (const req of required) {
+            if (!files.includes(req)) {
+              console.error(`Missing required tarball file: ${req}`);
+              process.exit(1);
+            }
+          }
+
+          const hasDist = files.some((p) => p.startsWith("dist/"));
+          if (!hasDist) {
+            console.error("Tarball is missing dist/ output.");
+            process.exit(1);
+          }
+
+          const forbiddenPrefixes = ["src/", "tests/", ".spec-engine/", ".github/"];
+          const forbiddenExact = new Set([".gitignore", "dist/version.js"]);
+          for (const file of files) {
+            if (forbiddenExact.has(file) || file.endsWith(".tgz")) {
+              console.error(`Forbidden file in tarball: ${file}`);
+              process.exit(1);
+            }
+            for (const prefix of forbiddenPrefixes) {
+              if (file.startsWith(prefix)) {
+                console.error(`Forbidden path in tarball: ${file}`);
+                process.exit(1);
+              }
+            }
+          }
+          console.log(`Tarball guard passed (${files.length} files verified).`);
+          EOF
+
+      - name: Security audit (fail on high/critical, summarize moderate/low)
+        run: |
+          set +e
+          AUDIT_JSON=$(npm audit --json 2>/dev/null)
+          export AUDIT_JSON
+          set -e
+          node --input-type=module - <<'EOF'
+          import { appendFileSync } from "node:fs";
+          const raw = (process.env.AUDIT_JSON ?? "").trim();
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+          if (!raw) {
+            if (summaryPath) {
+              appendFileSync(summaryPath, "### npm audit summary\n\nNo JSON output received from \`npm audit --json\`.\n\n");
+            }
+            process.exit(0);
+          }
+          const data = JSON.parse(raw);
+          const counts = data.metadata?.vulnerabilities ?? {};
+          const info = Number(counts.info ?? 0);
+          const low = Number(counts.low ?? 0);
+          const moderate = Number(counts.moderate ?? 0);
+          const high = Number(counts.high ?? 0);
+          const critical = Number(counts.critical ?? 0);
+          const lines = [
+            "### npm audit summary",
+            "",
+            "| Severity | Count |",
+            "| --- | ---: |",
+            `| Critical | ${critical} |`,
+            `| High | ${high} |`,
+            `| Moderate | ${moderate} |`,
+            `| Low | ${low} |`,
+            `| Info | ${info} |`,
+            ""
+          ];
+          if (summaryPath) {
+            appendFileSync(summaryPath, `${lines.join("\n")}\n`);
+          }
+          console.log(`npm audit counts: critical=${critical}, high=${high}, moderate=${moderate}, low=${low}, info=${info}`);
+          EOF
+          npm audit --audit-level=high

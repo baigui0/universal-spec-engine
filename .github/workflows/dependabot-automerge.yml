@@ -1,0 +1,300 @@
+name: Dependabot Auto-Merge
+
+on:
+  workflow_run:
+    workflows:
+      - "CI"
+    types:
+      - completed
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+      - unlabeled
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  automerge-dev-deps:
+    name: Zero-Trust Dev-Deps Auto-Merge
+    runs-on: ubuntu-latest
+    if: >-
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      ) || (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login == 'dependabot[bot]'
+      )
+    permissions:
+      contents: write
+      pull-requests: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Evaluate fail-closed gates and auto-merge eligible devDependencies PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER_EVENT: ${{ github.event.pull_request.number }}
+          RUN_ID_EVENT: ${{ github.event.workflow_run.id }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_PULL_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from "node:child_process";
+
+          const token = process.env.GH_TOKEN;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const eventName = process.env.EVENT_NAME;
+
+          if (!token || !repo) {
+            console.error("Missing GH_TOKEN or GITHUB_REPOSITORY.");
+            process.exit(1);
+          }
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+            "User-Agent": "universal-spec-engine-dependabot-automerge"
+          };
+
+          async function ghGet(path) {
+            const resp = await fetch(`https://api.github.com${path}`, { headers });
+            if (!resp.ok) {
+              throw new Error(`GitHub GET ${path} failed (HTTP ${resp.status})`);
+            }
+            return resp.json();
+          }
+
+          async function ghGetAllPages(basePath) {
+            const all = [];
+            for (let page = 1; page <= 20; page += 1) {
+              const sep = basePath.includes("?") ? "&" : "?";
+              const items = await ghGet(`${basePath}${sep}per_page=100&page=${page}`);
+              if (!Array.isArray(items) || items.length === 0) {
+                break;
+              }
+              all.push(...items);
+              if (items.length < 100) {
+                break;
+              }
+            }
+            return all;
+          }
+
+          let prNumber = process.env.PR_NUMBER_EVENT ? Number(process.env.PR_NUMBER_EVENT) : 0;
+          if (!prNumber && process.env.RUN_PULL_NUMBER) {
+            prNumber = Number(process.env.RUN_PULL_NUMBER);
+          }
+          if (!prNumber && process.env.RUN_HEAD_BRANCH) {
+            const [owner] = repo.split("/");
+            const prs = await ghGet(
+              `/repos/${repo}/pulls?state=open&base=main&head=${encodeURIComponent(`${owner}:${process.env.RUN_HEAD_BRANCH}`)}`
+            );
+            if (Array.isArray(prs) && prs.length > 0) {
+              prNumber = Number(prs[0].number);
+            }
+          }
+
+          if (!prNumber) {
+            console.log("No open pull request matched this event. Skipping.");
+            process.exit(0);
+          }
+
+          const pr = await ghGet(`/repos/${repo}/pulls/${prNumber}`);
+          if (pr.state !== "open") {
+            console.log(`PR #${prNumber} is not open (${pr.state}). Skipping.`);
+            process.exit(0);
+          }
+
+          // Gate 1: dependabot[bot], non-draft, non-fork, base=main
+          if (pr.user?.login !== "dependabot[bot]") {
+            console.log(`PR #${prNumber} author is ${pr.user?.login ?? "unknown"}, not dependabot[bot]. Skipping.`);
+            process.exit(0);
+          }
+          if (pr.draft === true) {
+            console.log(`PR #${prNumber} is a draft. Skipping.`);
+            process.exit(0);
+          }
+          if (pr.head?.repo?.fork !== false || pr.head?.repo?.full_name !== repo) {
+            console.error(`Gate 1 failed: PR #${prNumber} originates from a fork or external repo.`);
+            process.exit(1);
+          }
+          if (pr.base?.ref !== "main") {
+            console.log(`PR #${prNumber} targets ${pr.base?.ref}, not main. Skipping.`);
+            process.exit(0);
+          }
+
+          // Gate 2: Zero CHANGES_REQUESTED reviews (latest review per reviewer)
+          const reviews = await ghGetAllPages(`/repos/${repo}/pulls/${prNumber}/reviews`);
+          const latestReviewByUser = new Map();
+          for (const review of reviews) {
+            const login = review.user?.login;
+            if (!login) continue;
+            if (review.state === "COMMENTED") continue;
+            latestReviewByUser.set(login, review.state);
+          }
+          for (const [login, state] of latestReviewByUser) {
+            if (state === "CHANGES_REQUESTED") {
+              console.error(`Gate 2 failed: PR #${prNumber} has CHANGES_REQUESTED from ${login}.`);
+              process.exit(1);
+            }
+          }
+
+          // Gate 3: Changed files strictly subset of package.json and package-lock.json
+          const prFiles = await ghGetAllPages(`/repos/${repo}/pulls/${prNumber}/files`);
+          const allowedFiles = new Set(["package.json", "package-lock.json"]);
+          if (prFiles.length === 0) {
+            console.error(`Gate 3 failed: PR #${prNumber} has no changed files.`);
+            process.exit(1);
+          }
+          for (const file of prFiles) {
+            if (!allowedFiles.has(file.filename)) {
+              console.error(`Gate 3 failed: unexpected file modified in PR #${prNumber}: ${file.filename}`);
+              process.exit(1);
+            }
+          }
+
+          // Gate 4: Label & diff guard (reject runtime dependencies / peerDependencies / optionalDependencies)
+          const labels = new Set((pr.labels ?? []).map((l) => l.name));
+          if (labels.has("needs-manual-review")) {
+            console.log(`Gate 4: PR #${prNumber} carries needs-manual-review label. Skipping auto-merge.`);
+            process.exit(0);
+          }
+
+          const headSha = pr.head?.sha;
+          const baseSha = pr.base?.sha;
+          if (!headSha || !baseSha) {
+            console.error(`Gate 4 failed: missing head/base SHA on PR #${prNumber}.`);
+            process.exit(1);
+          }
+
+          async function fetchPackageJsonAt(ref) {
+            const contentResp = await ghGet(`/repos/${repo}/contents/package.json?ref=${encodeURIComponent(ref)}`);
+            const decoded = Buffer.from(contentResp.content, "base64").toString("utf8");
+            return JSON.parse(decoded);
+          }
+
+          const basePkg = await fetchPackageJsonAt(baseSha);
+          const headPkg = await fetchPackageJsonAt(headSha);
+
+          const guardedSections = ["dependencies", "optionalDependencies", "peerDependencies"];
+          for (const section of guardedSections) {
+            const baseVal = JSON.stringify(basePkg[section] ?? null);
+            const headVal = JSON.stringify(headPkg[section] ?? null);
+            if (baseVal !== headVal) {
+              console.error(`Gate 4 blocked: PR #${prNumber} modifies ${section}.`);
+              process.exit(0);
+            }
+          }
+
+          const pkgFile = prFiles.find((f) => f.filename === "package.json");
+          if (pkgFile?.patch) {
+            const lines = pkgFile.patch.split(/\r?\n/);
+            let currentSection = "";
+            for (const line of lines) {
+              if (/"(dependencies|optionalDependencies|peerDependencies|devDependencies)"\s*:/.test(line)) {
+                const m = line.match(/"(dependencies|optionalDependencies|peerDependencies|devDependencies)"\s*:/);
+                if (m) currentSection = m[1];
+              }
+              if ((line.startsWith("+") || line.startsWith("-")) && !line.startsWith("+++") && !line.startsWith("---")) {
+                if (/"(dependencies|optionalDependencies|peerDependencies)"\s*:/.test(line)) {
+                  console.error(`Gate 4 blocked: diff touches guarded dependency section header in PR #${prNumber}.`);
+                  process.exit(0);
+                }
+                if (currentSection && currentSection !== "devDependencies") {
+                  console.error(`Gate 4 blocked: diff modifies ${currentSection} in PR #${prNumber}.`);
+                  process.exit(0);
+                }
+              }
+            }
+          }
+
+          const devChanged = JSON.stringify(basePkg.devDependencies ?? null) !== JSON.stringify(headPkg.devDependencies ?? null);
+          const titleOrBranchHintsDev =
+            /dev-dependencies|devdependencies/i.test(pr.title ?? "") ||
+            /dev-dependencies/i.test(pr.head?.ref ?? "");
+          if (!devChanged && !titleOrBranchHintsDev) {
+            console.error(`Gate 4 blocked: PR #${prNumber} does not show a devDependencies update.`);
+            process.exit(0);
+          }
+
+          if (eventName === "pull_request") {
+            console.log(`Pre-check passed for PR #${prNumber}; waiting for CI workflow_run completion to auto-merge.`);
+            process.exit(0);
+          }
+
+          // Gate 5: Verify matching CI workflow_run jobs & HEAD_SHA check-runs all succeeded
+          const runId = process.env.RUN_ID_EVENT;
+          const runHeadSha = process.env.RUN_HEAD_SHA;
+          if (!runId || !runHeadSha || runHeadSha !== headSha) {
+            console.error(`Gate 5 failed: CI run SHA (${runHeadSha}) does not match PR HEAD SHA (${headSha}).`);
+            process.exit(1);
+          }
+
+          const jobsResp = await ghGet(`/repos/${repo}/actions/runs/${runId}/jobs?per_page=100`);
+          const jobs = jobsResp.jobs ?? [];
+          if (jobs.length === 0) {
+            console.error(`Gate 5 failed: CI run ${runId} reported zero jobs.`);
+            process.exit(1);
+          }
+          for (const job of jobs) {
+            if (job.status !== "completed" || job.conclusion !== "success") {
+              console.error(`Gate 5 failed: CI job "${job.name}" did not succeed (${job.status}/${job.conclusion}).`);
+              process.exit(1);
+            }
+          }
+
+          const checkRunsResp = await ghGet(`/repos/${repo}/commits/${headSha}/check-runs?per_page=100`);
+          const ciCheckRuns = (checkRunsResp.check_runs ?? []).filter((cr) =>
+            String(cr.name ?? "").startsWith("Verify (")
+          );
+          if (ciCheckRuns.length === 0) {
+            console.error(`Gate 5 failed: no CI matrix check-runs found on ${headSha}.`);
+            process.exit(1);
+          }
+          for (const cr of ciCheckRuns) {
+            if (cr.status !== "completed" || cr.conclusion !== "success") {
+              console.error(`Gate 5 failed: check-run "${cr.name}" is ${cr.status}/${cr.conclusion}.`);
+              process.exit(1);
+            }
+          }
+
+          console.log(`All 5 gates passed for PR #${prNumber} (${headSha}). Enabling squash auto-merge...`);
+          try {
+            execFileSync("gh", ["pr", "merge", String(prNumber), "--repo", repo, "--squash", "--auto"], {
+              encoding: "utf8",
+              stdio: ["ignore", "pipe", "pipe"]
+            });
+            console.log(`Auto-merge enabled for PR #${prNumber}.`);
+          } catch (err) {
+            const stderr = err && typeof err === "object" && "stderr" in err ? String(err.stderr) : "";
+            const stdout = err && typeof err === "object" && "stdout" in err ? String(err.stdout) : "";
+            const combined = `${stdout}\n${stderr}`;
+            if (/clean status|already mergeable/i.test(combined)) {
+              console.log(`PR #${prNumber} is already in clean status; merging directly with squash...`);
+              execFileSync("gh", ["pr", "merge", String(prNumber), "--repo", repo, "--squash"], {
+                stdio: "inherit"
+              });
+            } else {
+              console.error(combined || (err instanceof Error ? err.message : String(err)));
+              process.exit(1);
+            }
+          }
+          EOF

@@ -1,0 +1,84 @@
+name: Bug Report
+description: Report a deterministic contract, research, blueprint, task DAG, or drift-check bug in universal-spec-engine
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue with `universal-spec-engine`. Please redact any private hostnames, filesystem paths, API tokens, or proprietary source code before submitting.
+
+  - type: dropdown
+    id: mcp-client
+    attributes:
+      label: MCP Client
+      description: Which MCP client invoked `universal-spec-engine`?
+      options:
+        - Claude Code
+        - Cursor
+        - Windsurf
+        - VS Code
+        - Gemini CLI
+        - Claude Desktop
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS & Node.js Version
+      description: Output of `node --version` and your operating system (e.g. `v24.21.0 on Windows 11` or `v24.12.0 on Ubuntu 24.04`).
+      placeholder: "v24.x.x on Ubuntu 24.04 / Windows 11 / macOS"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: lifecycle-phase
+    attributes:
+      label: Lifecycle Phase
+      description: Which lifecycle phase or subsystem failed?
+      options:
+        - DECODE
+        - RESEARCH
+        - INTERROGATE
+        - BLUEPRINT
+        - BUILD
+        - VERIFY
+        - CLI / Startup
+    validations:
+      required: true
+
+  - type: dropdown
+    id: conformance-verdict
+    attributes:
+      label: verify_build_conformance Verdict
+      description: If applicable, what verdict did `verify_build_conformance` return?
+      options:
+        - N/A
+        - PASS
+        - WARN
+        - FAIL
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro-steps
+    attributes:
+      label: Redacted Reproduction Steps
+      description: Minimal redacted steps, MCP tool call inputs, or CLI flags needed to reproduce the issue.
+      placeholder: |
+        1. Run `init_project` with `{ domain: "cli_tool", ... }`
+        2. Run `run_stack_research` with ...
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs Actual Behavior & Redacted Logs
+      description: What you expected vs what occurred, including redacted `stderr` or JSON-RPC error payloads.
+    validations:
+      required: true
