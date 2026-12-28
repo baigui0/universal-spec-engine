@@ -8,6 +8,8 @@ updates:
       time: "06:00"
       timezone: "UTC"
     open-pull-requests-limit: 6
+    cooldown:
+      default-days: 3
     labels:
       - "dependencies"
       - "automated"
@@ -35,8 +37,11 @@ updates:
       time: "06:00"
       timezone: "UTC"
     open-pull-requests-limit: 3
+    cooldown:
+      default-days: 3
     labels:
       - "ci"
+      - "needs-manual-review"
       - "automated"
     commit-message:
       prefix: "chore(ci)"

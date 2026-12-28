@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
+    inputs:
+      run_live_smoke:
+        description: "Run live upstream adapter smoke check"
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -13,7 +18,7 @@ concurrency:
 
 jobs:
   freshness-audit:
-    name: Freshness & Security Audit
+    name: Freshness & Security Audit (Node 24)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -111,7 +116,7 @@ jobs:
           }
 
           const summaryLines = [
-            "## Weekly Freshness & Audit Summary",
+            "## Weekly Freshness & Audit Summary (Node 24)",
             "",
             "### Vulnerability Counts (`npm audit`)",
             "| Severity | Count |",
@@ -262,4 +267,261 @@ jobs:
           }
 
           process.exit(1);
+          EOF
+
+  future-node-lts-check:
+    name: Future Node LTS Forward-Compatibility Check
+    needs:
+      - freshness-audit
+    if: always()
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js lts/*
+        uses: actions/setup-node@v4
+        with:
+          node-version: "lts/*"
+          cache: npm
+
+      - name: Record active LTS Node version
+        id: lts_version
+        run: echo "version=$(node -v)" >> "$GITHUB_OUTPUT"
+
+      - name: Install locked dependencies
+        id: install
+        continue-on-error: true
+        run: npm ci
+
+      - name: Typecheck (Node LTS)
+        id: typecheck
+        continue-on-error: true
+        run: npm run typecheck
+
+      - name: Build (Node LTS)
+        id: build
+        continue-on-error: true
+        run: npm run build
+
+      - name: Run test suite (Node LTS)
+        id: test
+        continue-on-error: true
+        run: npm test
+
+      - name: Report forward-compatibility status & warn if Node 24 passed but lts/* failed
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE24_RESULT: ${{ needs.freshness-audit.result }}
+          LTS_NODE_VERSION: ${{ steps.lts_version.outputs.version }}
+          OUTCOME_INSTALL: ${{ steps.install.outcome }}
+          OUTCOME_TYPECHECK: ${{ steps.typecheck.outcome }}
+          OUTCOME_BUILD: ${{ steps.build.outcome }}
+          OUTCOME_TEST: ${{ steps.test.outcome }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { appendFileSync } from "node:fs";
+
+          const ltsVersion = process.env.LTS_NODE_VERSION || "unknown";
+          const node24Result = process.env.NODE24_RESULT || "unknown";
+          const checks = [
+            ["npm ci", process.env.OUTCOME_INSTALL],
+            ["typecheck", process.env.OUTCOME_TYPECHECK],
+            ["build", process.env.OUTCOME_BUILD],
+            ["test", process.env.OUTCOME_TEST]
+          ];
+          const failed = checks.filter(([, outcome]) => outcome !== "success").map(([name]) => name);
+          const statusLabel = failed.length === 0 ? "PASS" : "WARN (Non-Blocking)";
+
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+          if (summaryPath) {
+            const lines = [
+              "## Future Node LTS Forward-Compatibility",
+              "",
+              `- **Resolved \`lts/*\` version:** \`${ltsVersion}\``,
+              `- **Node 24 baseline result:** \`${node24Result}\``,
+              `- **Forward-compatibility status:** **${statusLabel}**`,
+              ...(failed.length > 0 ? [`- **Failed steps on \`${ltsVersion}\`:** ${failed.map((f) => `\`${f}\``).join(", ")}`] : []),
+              ""
+            ];
+            appendFileSync(summaryPath, `${lines.join("\n")}\n`);
+          }
+
+          if (failed.length === 0) {
+            console.log(`Forward-compatibility check passed on Node ${ltsVersion}.`);
+            process.exit(0);
+          }
+
+          if (node24Result !== "success") {
+            console.log(`Node 24 baseline did not pass (${node24Result}); skipping duplicate LTS warning issue.`);
+            process.exit(1);
+          }
+
+          const token = process.env.GITHUB_TOKEN;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const serverUrl = process.env.GITHUB_SERVER_URL ?? "https://github.com";
+          const runId = process.env.GITHUB_RUN_ID;
+          const runUrl = `${serverUrl}/${repo}/actions/runs/${runId}`;
+
+          if (!token || !repo) {
+            process.exit(1);
+          }
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+            "User-Agent": "universal-spec-engine-lts-forward-compat"
+          };
+
+          let existingIssue = null;
+          for (let page = 1; page <= 20; page += 1) {
+            const url = `https://api.github.com/repos/${repo}/issues?state=open&labels=automated-audit&per_page=100&page=${page}`;
+            const resp = await fetch(url, { headers });
+            if (!resp.ok) {
+              throw new Error(`Failed to list issues (HTTP ${resp.status})`);
+            }
+            const items = await resp.json();
+            if (!Array.isArray(items) || items.length === 0) {
+              break;
+            }
+            const match = items.find(
+              (item) =>
+                item &&
+                !item.pull_request &&
+                typeof item.title === "string" &&
+                item.title.startsWith("[Automated Audit]")
+            );
+            if (match) {
+              existingIssue = match;
+              break;
+            }
+            if (items.length < 100) {
+              break;
+            }
+          }
+
+          const warningBody = [
+            `[Future-Node Warning] Node 24 baseline passed, but \`lts/*\` (\`${ltsVersion}\`) failed forward-compatibility checks on ${new Date().toISOString()}.`,
+            "",
+            `Run: ${runUrl}`,
+            "",
+            `Failed steps on \`${ltsVersion}\`:`,
+            failed.map((f) => `- \`${f}\``).join("\n")
+          ].join("\n");
+
+          if (existingIssue) {
+            const resp = await fetch(
+              `https://api.github.com/repos/${repo}/issues/${existingIssue.number}/comments`,
+              {
+                method: "POST",
+                headers,
+                body: JSON.stringify({ body: warningBody })
+              }
+            );
+            if (!resp.ok) {
+              throw new Error(`Failed to comment on issue #${existingIssue.number} (HTTP ${resp.status})`);
+            }
+          } else {
+            const resp = await fetch(`https://api.github.com/repos/${repo}/issues`, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                title: `[Automated Audit] Future-Node Warning (lts/* ${ltsVersion})`,
+                body: warningBody,
+                labels: ["automated-audit"]
+              })
+            });
+            if (!resp.ok) {
+              throw new Error(`Failed to create LTS warning issue (HTTP ${resp.status})`);
+            }
+          }
+
+          process.exit(1);
+          EOF
+
+  monthly-live-adapter-check:
+    name: Monthly Live Adapter Health Check (Non-Blocking)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_live_smoke == true) ||
+      github.event_name == 'schedule'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Determine whether monthly live check should execute
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_LIVE_SMOKE: ${{ inputs.run_live_smoke }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { appendFileSync } from "node:fs";
+          const eventName = process.env.EVENT_NAME;
+          const explicit = process.env.INPUT_LIVE_SMOKE === "true";
+          const utcDay = new Date().getUTCDate();
+          const shouldRun = explicit || (eventName === "schedule" && utcDay >= 1 && utcDay <= 7);
+          appendFileSync(process.env.GITHUB_OUTPUT, `should_run=${shouldRun ? "true" : "false"}\n`);
+          console.log(`Monthly live adapter gate: event=${eventName}, utcDay=${utcDay}, should_run=${shouldRun}`);
+          EOF
+
+      - name: Checkout repository
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install locked dependencies
+        if: steps.gate.outputs.should_run == 'true'
+        run: npm ci
+
+      - name: Run live Tier-1 adapter smoke check
+        id: live_smoke
+        if: steps.gate.outputs.should_run == 'true'
+        continue-on-error: true
+        run: npm run test:live
+
+      - name: Summarize monthly live adapter health
+        if: always() && steps.gate.outputs.should_run == 'true'
+        env:
+          OUTCOME_LIVE_SMOKE: ${{ steps.live_smoke.outcome }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { appendFileSync } from "node:fs";
+          const outcome = process.env.OUTCOME_LIVE_SMOKE || "unknown";
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+          if (summaryPath) {
+            const lines = [
+              "## Monthly Live Adapter Health Check (Non-Blocking)",
+              "",
+              `- **Upstream check (\`npm run test:live\` — deps.dev, osv.dev, endoflife.date):** **${outcome === "success" ? "PASS" : `WARN (${outcome})`}**`,
+              ""
+            ];
+            appendFileSync(summaryPath, `${lines.join("\n")}\n`);
+          }
+          if (outcome !== "success") {
+            process.exit(1);
+          }
           EOF

@@ -15,6 +15,9 @@ on:
       - reopened
       - ready_for_review
       - unlabeled
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -36,7 +39,9 @@ jobs:
         github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.user.login == 'dependabot[bot]'
-      )
+      ) ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
       pull-requests: write
@@ -44,7 +49,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Evaluate fail-closed gates and auto-merge eligible devDependencies PR
+      - name: Evaluate fail-closed gates, 72h cooldown, and auto-merge eligible devDependencies PRs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
@@ -56,6 +61,9 @@ jobs:
         run: |
           node --input-type=module - <<'EOF'
           import { execFileSync } from "node:child_process";
+
+          const COOLDOWN_HOURS = 72;
+          const COOLDOWN_MS = COOLDOWN_HOURS * 60 * 60 * 1000;
 
           const token = process.env.GH_TOKEN;
           const repo = process.env.GITHUB_REPOSITORY;
@@ -98,6 +106,326 @@ jobs:
             return all;
           }
 
+          async function ensureManualReviewLabel(prNumber, existingLabels) {
+            if (existingLabels.has("needs-manual-review") || eventName === "pull_request") {
+              return;
+            }
+            try {
+              const resp = await fetch(
+                `https://api.github.com/repos/${repo}/issues/${prNumber}/labels`,
+                {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({ labels: ["needs-manual-review"] })
+                }
+              );
+              if (resp.ok) {
+                console.log(`Added needs-manual-review label to PR #${prNumber}.`);
+              }
+            } catch (err) {
+              console.error(
+                `Warning: could not apply needs-manual-review label to PR #${prNumber}:`,
+                err instanceof Error ? err.message : String(err)
+              );
+            }
+          }
+
+          function extractMajorVersion(specifier) {
+            if (typeof specifier !== "string") return null;
+            const m = specifier.trim().match(/^[\^~>=<]*\s*v?(\d+)(?:\.|$)/);
+            return m ? Number(m[1]) : null;
+          }
+
+          function titleIndicatesMajorBump(title) {
+            if (typeof title !== "string") return false;
+            if (/\bmajor\b/i.test(title)) {
+              return true;
+            }
+            const m = title.match(/\bfrom\s+[\^~>=<]*v?(\d+)\.\d+\.\d+[^\s]*\s+to\s+[\^~>=<]*v?(\d+)\.\d+\.\d+/i);
+            if (m && Number(m[1]) !== Number(m[2])) {
+              return true;
+            }
+            return false;
+          }
+
+          async function verifyGreenCiForHead(headSha, pr) {
+            if (eventName === "workflow_run") {
+              const runId = process.env.RUN_ID_EVENT;
+              const runHeadSha = process.env.RUN_HEAD_SHA;
+              if (!runId || !runHeadSha || runHeadSha !== headSha) {
+                return { ok: false, reason: `CI run SHA (${runHeadSha}) does not match PR HEAD SHA (${headSha}).` };
+              }
+              const jobsResp = await ghGet(`/repos/${repo}/actions/runs/${runId}/jobs?per_page=100`);
+              const jobs = jobsResp.jobs ?? [];
+              if (jobs.length === 0) {
+                return { ok: false, reason: `CI run ${runId} reported zero jobs.` };
+              }
+              for (const job of jobs) {
+                if (job.status !== "completed" || job.conclusion !== "success") {
+                  return { ok: false, reason: `CI job "${job.name}" did not succeed (${job.status}/${job.conclusion}).` };
+                }
+              }
+            } else {
+              // For daily schedule / workflow_dispatch, look up the latest CI workflow run on headSha
+              const runsResp = await ghGet(
+                `/repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${encodeURIComponent(headSha)}&per_page=20`
+              );
+              const ciRuns = (runsResp.workflow_runs ?? []).filter(
+                (r) =>
+                  r.event === "pull_request" &&
+                  r.head_repository?.full_name === repo &&
+                  r.status === "completed" &&
+                  r.conclusion === "success"
+              );
+              if (ciRuns.length === 0) {
+                return { ok: false, reason: `No completed successful CI workflow_run found for HEAD SHA ${headSha}.` };
+              }
+              const latestRun = ciRuns[0];
+              const jobsResp = await ghGet(`/repos/${repo}/actions/runs/${latestRun.id}/jobs?per_page=100`);
+              const jobs = jobsResp.jobs ?? [];
+              if (jobs.length === 0) {
+                return { ok: false, reason: `CI run ${latestRun.id} reported zero jobs.` };
+              }
+              for (const job of jobs) {
+                if (job.status !== "completed" || job.conclusion !== "success") {
+                  return { ok: false, reason: `CI job "${job.name}" did not succeed (${job.status}/${job.conclusion}).` };
+                }
+              }
+            }
+
+            const checkRunsResp = await ghGet(`/repos/${repo}/commits/${headSha}/check-runs?per_page=100`);
+            const ciCheckRuns = (checkRunsResp.check_runs ?? []).filter((cr) =>
+              String(cr.name ?? "").startsWith("Verify (")
+            );
+            if (ciCheckRuns.length === 0) {
+              return { ok: false, reason: `No CI matrix check-runs found on ${headSha}.` };
+            }
+            for (const cr of ciCheckRuns) {
+              if (cr.status !== "completed" || cr.conclusion !== "success") {
+                return { ok: false, reason: `Check-run "${cr.name}" is ${cr.status}/${cr.conclusion}.` };
+              }
+            }
+            if (pr.mergeable_state === "dirty" || pr.mergeable_state === "behind") {
+              return { ok: false, reason: `PR #${pr.number} mergeable_state is "${pr.mergeable_state}".` };
+            }
+            return { ok: true };
+          }
+
+          async function evaluateAndMaybeMergePr(pr) {
+            const prNumber = pr.number;
+            if (pr.state !== "open") {
+              console.log(`PR #${prNumber} is not open (${pr.state}). Skipping.`);
+              return;
+            }
+
+            // Gate 1: dependabot[bot], non-draft, non-fork, base=main
+            if (pr.user?.login !== "dependabot[bot]") {
+              console.log(`PR #${prNumber} author is ${pr.user?.login ?? "unknown"}, not dependabot[bot]. Skipping.`);
+              return;
+            }
+            if (pr.draft === true) {
+              console.log(`PR #${prNumber} is a draft. Skipping.`);
+              return;
+            }
+            if (pr.head?.repo?.fork !== false || pr.head?.repo?.full_name !== repo) {
+              console.error(`Gate 1 blocked: PR #${prNumber} originates from a fork or external repo.`);
+              return;
+            }
+            if (pr.base?.ref !== "main") {
+              console.log(`PR #${prNumber} targets ${pr.base?.ref}, not main. Skipping.`);
+              return;
+            }
+
+            const labels = new Set((pr.labels ?? []).map((l) => l.name));
+            if (labels.has("needs-manual-review")) {
+              console.log(`Gate 4: PR #${prNumber} carries needs-manual-review label. Skipping auto-merge.`);
+              return;
+            }
+
+            // Gate 2: Zero CHANGES_REQUESTED reviews (latest review per reviewer)
+            const reviews = await ghGetAllPages(`/repos/${repo}/pulls/${prNumber}/reviews`);
+            const latestReviewByUser = new Map();
+            for (const review of reviews) {
+              const login = review.user?.login;
+              if (!login) continue;
+              if (review.state === "COMMENTED") continue;
+              latestReviewByUser.set(login, review.state);
+            }
+            for (const [login, state] of latestReviewByUser) {
+              if (state === "CHANGES_REQUESTED") {
+                console.error(`Gate 2 blocked: PR #${prNumber} has CHANGES_REQUESTED from ${login}.`);
+                return;
+              }
+            }
+
+            // Gate 3: Changed files strictly subset of package.json and package-lock.json
+            const prFiles = await ghGetAllPages(`/repos/${repo}/pulls/${prNumber}/files`);
+            const allowedFiles = new Set(["package.json", "package-lock.json"]);
+            if (prFiles.length === 0) {
+              console.error(`Gate 3 blocked: PR #${prNumber} has no changed files.`);
+              return;
+            }
+            for (const file of prFiles) {
+              if (!allowedFiles.has(file.filename)) {
+                console.error(`Gate 3 blocked: unexpected file modified in PR #${prNumber}: ${file.filename}`);
+                await ensureManualReviewLabel(prNumber, labels);
+                return;
+              }
+            }
+
+            // Gate 4: Runtime dependency protection & major-bump block
+            if (titleIndicatesMajorBump(pr.title)) {
+              console.log(`Gate 4 blocked: PR #${prNumber} title indicates a major version bump ("${pr.title}").`);
+              await ensureManualReviewLabel(prNumber, labels);
+              return;
+            }
+
+            const headSha = pr.head?.sha;
+            const baseSha = pr.base?.sha;
+            if (!headSha || !baseSha) {
+              console.error(`Gate 4 blocked: missing head/base SHA on PR #${prNumber}.`);
+              return;
+            }
+
+            async function fetchPackageJsonAt(ref) {
+              const contentResp = await ghGet(`/repos/${repo}/contents/package.json?ref=${encodeURIComponent(ref)}`);
+              const decoded = Buffer.from(contentResp.content, "base64").toString("utf8");
+              return JSON.parse(decoded);
+            }
+
+            const basePkg = await fetchPackageJsonAt(baseSha);
+            const headPkg = await fetchPackageJsonAt(headSha);
+
+            const guardedSections = ["dependencies", "optionalDependencies", "peerDependencies"];
+            for (const section of guardedSections) {
+              const baseVal = JSON.stringify(basePkg[section] ?? null);
+              const headVal = JSON.stringify(headPkg[section] ?? null);
+              if (baseVal !== headVal) {
+                console.log(`Gate 4 blocked: PR #${prNumber} modifies ${section}.`);
+                await ensureManualReviewLabel(prNumber, labels);
+                return;
+              }
+            }
+
+            const pkgFile = prFiles.find((f) => f.filename === "package.json");
+            if (pkgFile?.patch) {
+              const lines = pkgFile.patch.split(/\r?\n/);
+              let currentSection = "";
+              for (const line of lines) {
+                if (/"(dependencies|optionalDependencies|peerDependencies|devDependencies)"\s*:/.test(line)) {
+                  const m = line.match(/"(dependencies|optionalDependencies|peerDependencies|devDependencies)"\s*:/);
+                  if (m) currentSection = m[1];
+                }
+                if ((line.startsWith("+") || line.startsWith("-")) && !line.startsWith("+++") && !line.startsWith("---")) {
+                  if (/"(dependencies|optionalDependencies|peerDependencies)"\s*:/.test(line)) {
+                    console.log(`Gate 4 blocked: diff touches guarded dependency section header in PR #${prNumber}.`);
+                    await ensureManualReviewLabel(prNumber, labels);
+                    return;
+                  }
+                  if (currentSection && currentSection !== "devDependencies") {
+                    console.log(`Gate 4 blocked: diff modifies ${currentSection} in PR #${prNumber}.`);
+                    await ensureManualReviewLabel(prNumber, labels);
+                    return;
+                  }
+                }
+              }
+            }
+
+            const baseDev = basePkg.devDependencies ?? {};
+            const headDev = headPkg.devDependencies ?? {};
+            for (const [depName, newSpec] of Object.entries(headDev)) {
+              const oldSpec = baseDev[depName];
+              if (oldSpec === undefined) {
+                console.log(`Gate 4 blocked: PR #${prNumber} adds new devDependency "${depName}".`);
+                await ensureManualReviewLabel(prNumber, labels);
+                return;
+              }
+              if (oldSpec !== newSpec) {
+                const oldMajor = extractMajorVersion(oldSpec);
+                const newMajor = extractMajorVersion(newSpec);
+                if (oldMajor === null || newMajor === null || oldMajor !== newMajor) {
+                  console.log(
+                    `Gate 4 blocked: PR #${prNumber} has major/non-semver devDependency bump for "${depName}" (${oldSpec} -> ${newSpec}).`
+                  );
+                  await ensureManualReviewLabel(prNumber, labels);
+                  return;
+                }
+              }
+            }
+
+            const devChanged = JSON.stringify(baseDev) !== JSON.stringify(headDev);
+            const titleOrBranchHintsDev =
+              /dev-dependencies|devdependencies/i.test(pr.title ?? "") ||
+              /dev-dependencies/i.test(pr.head?.ref ?? "");
+            if (!devChanged && !titleOrBranchHintsDev) {
+              console.log(`Gate 4 blocked: PR #${prNumber} does not show a devDependencies update.`);
+              return;
+            }
+
+            // Gate 5: 72-hour PR cooldown check (supply-chain window against Day-0 compromises)
+            const createdMs = Date.parse(pr.created_at ?? "");
+            if (!Number.isFinite(createdMs)) {
+              console.error(`Gate 5 blocked: PR #${prNumber} missing valid created_at timestamp.`);
+              return;
+            }
+            const ageMs = Date.now() - createdMs;
+            const ageHours = ageMs / (60 * 60 * 1000);
+            if (ageMs < COOLDOWN_MS) {
+              console.log(
+                `Cooldown active for PR #${prNumber}: age ${ageHours.toFixed(1)}h < ${COOLDOWN_HOURS}h. Deferring until daily schedule or next run.`
+              );
+              return;
+            }
+
+            if (eventName === "pull_request") {
+              console.log(
+                `Pre-check passed for PR #${prNumber} (age ${ageHours.toFixed(1)}h >= ${COOLDOWN_HOURS}h); waiting for CI workflow_run or daily sweep to merge.`
+              );
+              return;
+            }
+
+            // Gate 6: Verify matching CI workflow_run jobs & HEAD_SHA check-runs all succeeded
+            const ciStatus = await verifyGreenCiForHead(headSha, pr);
+            if (!ciStatus.ok) {
+              console.log(`Gate 6 blocked for PR #${prNumber}: ${ciStatus.reason}`);
+              return;
+            }
+
+            console.log(
+              `All gates passed for PR #${prNumber} (${headSha}, age ${ageHours.toFixed(1)}h >= ${COOLDOWN_HOURS}h). Enabling squash auto-merge...`
+            );
+            try {
+              execFileSync("gh", ["pr", "merge", String(prNumber), "--repo", repo, "--squash", "--auto"], {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"]
+              });
+              console.log(`Auto-merge enabled for PR #${prNumber}.`);
+            } catch (err) {
+              const stderr = err && typeof err === "object" && "stderr" in err ? String(err.stderr) : "";
+              const stdout = err && typeof err === "object" && "stdout" in err ? String(err.stdout) : "";
+              const combined = `${stdout}\n${stderr}`;
+              if (/clean status|already mergeable/i.test(combined)) {
+                console.log(`PR #${prNumber} is already in clean status; merging directly with squash...`);
+                execFileSync("gh", ["pr", "merge", String(prNumber), "--repo", repo, "--squash"], {
+                  stdio: "inherit"
+                });
+              } else {
+                throw new Error(combined || (err instanceof Error ? err.message : String(err)));
+              }
+            }
+          }
+
+          if (eventName === "schedule" || eventName === "workflow_dispatch") {
+            const openPrs = await ghGetAllPages(`/repos/${repo}/pulls?state=open&base=main`);
+            const dependabotPrs = openPrs.filter((p) => p.user?.login === "dependabot[bot]");
+            console.log(`Daily sweep found ${dependabotPrs.length} open dependabot[bot] PR(s) targeting main.`);
+            for (const summaryPr of dependabotPrs) {
+              const fullPr = await ghGet(`/repos/${repo}/pulls/${summaryPr.number}`);
+              await evaluateAndMaybeMergePr(fullPr);
+            }
+            process.exit(0);
+          }
+
           let prNumber = process.env.PR_NUMBER_EVENT ? Number(process.env.PR_NUMBER_EVENT) : 0;
           if (!prNumber && process.env.RUN_PULL_NUMBER) {
             prNumber = Number(process.env.RUN_PULL_NUMBER);
@@ -118,183 +446,5 @@ jobs:
           }
 
           const pr = await ghGet(`/repos/${repo}/pulls/${prNumber}`);
-          if (pr.state !== "open") {
-            console.log(`PR #${prNumber} is not open (${pr.state}). Skipping.`);
-            process.exit(0);
-          }
-
-          // Gate 1: dependabot[bot], non-draft, non-fork, base=main
-          if (pr.user?.login !== "dependabot[bot]") {
-            console.log(`PR #${prNumber} author is ${pr.user?.login ?? "unknown"}, not dependabot[bot]. Skipping.`);
-            process.exit(0);
-          }
-          if (pr.draft === true) {
-            console.log(`PR #${prNumber} is a draft. Skipping.`);
-            process.exit(0);
-          }
-          if (pr.head?.repo?.fork !== false || pr.head?.repo?.full_name !== repo) {
-            console.error(`Gate 1 failed: PR #${prNumber} originates from a fork or external repo.`);
-            process.exit(1);
-          }
-          if (pr.base?.ref !== "main") {
-            console.log(`PR #${prNumber} targets ${pr.base?.ref}, not main. Skipping.`);
-            process.exit(0);
-          }
-
-          // Gate 2: Zero CHANGES_REQUESTED reviews (latest review per reviewer)
-          const reviews = await ghGetAllPages(`/repos/${repo}/pulls/${prNumber}/reviews`);
-          const latestReviewByUser = new Map();
-          for (const review of reviews) {
-            const login = review.user?.login;
-            if (!login) continue;
-            if (review.state === "COMMENTED") continue;
-            latestReviewByUser.set(login, review.state);
-          }
-          for (const [login, state] of latestReviewByUser) {
-            if (state === "CHANGES_REQUESTED") {
-              console.error(`Gate 2 failed: PR #${prNumber} has CHANGES_REQUESTED from ${login}.`);
-              process.exit(1);
-            }
-          }
-
-          // Gate 3: Changed files strictly subset of package.json and package-lock.json
-          const prFiles = await ghGetAllPages(`/repos/${repo}/pulls/${prNumber}/files`);
-          const allowedFiles = new Set(["package.json", "package-lock.json"]);
-          if (prFiles.length === 0) {
-            console.error(`Gate 3 failed: PR #${prNumber} has no changed files.`);
-            process.exit(1);
-          }
-          for (const file of prFiles) {
-            if (!allowedFiles.has(file.filename)) {
-              console.error(`Gate 3 failed: unexpected file modified in PR #${prNumber}: ${file.filename}`);
-              process.exit(1);
-            }
-          }
-
-          // Gate 4: Label & diff guard (reject runtime dependencies / peerDependencies / optionalDependencies)
-          const labels = new Set((pr.labels ?? []).map((l) => l.name));
-          if (labels.has("needs-manual-review")) {
-            console.log(`Gate 4: PR #${prNumber} carries needs-manual-review label. Skipping auto-merge.`);
-            process.exit(0);
-          }
-
-          const headSha = pr.head?.sha;
-          const baseSha = pr.base?.sha;
-          if (!headSha || !baseSha) {
-            console.error(`Gate 4 failed: missing head/base SHA on PR #${prNumber}.`);
-            process.exit(1);
-          }
-
-          async function fetchPackageJsonAt(ref) {
-            const contentResp = await ghGet(`/repos/${repo}/contents/package.json?ref=${encodeURIComponent(ref)}`);
-            const decoded = Buffer.from(contentResp.content, "base64").toString("utf8");
-            return JSON.parse(decoded);
-          }
-
-          const basePkg = await fetchPackageJsonAt(baseSha);
-          const headPkg = await fetchPackageJsonAt(headSha);
-
-          const guardedSections = ["dependencies", "optionalDependencies", "peerDependencies"];
-          for (const section of guardedSections) {
-            const baseVal = JSON.stringify(basePkg[section] ?? null);
-            const headVal = JSON.stringify(headPkg[section] ?? null);
-            if (baseVal !== headVal) {
-              console.error(`Gate 4 blocked: PR #${prNumber} modifies ${section}.`);
-              process.exit(0);
-            }
-          }
-
-          const pkgFile = prFiles.find((f) => f.filename === "package.json");
-          if (pkgFile?.patch) {
-            const lines = pkgFile.patch.split(/\r?\n/);
-            let currentSection = "";
-            for (const line of lines) {
-              if (/"(dependencies|optionalDependencies|peerDependencies|devDependencies)"\s*:/.test(line)) {
-                const m = line.match(/"(dependencies|optionalDependencies|peerDependencies|devDependencies)"\s*:/);
-                if (m) currentSection = m[1];
-              }
-              if ((line.startsWith("+") || line.startsWith("-")) && !line.startsWith("+++") && !line.startsWith("---")) {
-                if (/"(dependencies|optionalDependencies|peerDependencies)"\s*:/.test(line)) {
-                  console.error(`Gate 4 blocked: diff touches guarded dependency section header in PR #${prNumber}.`);
-                  process.exit(0);
-                }
-                if (currentSection && currentSection !== "devDependencies") {
-                  console.error(`Gate 4 blocked: diff modifies ${currentSection} in PR #${prNumber}.`);
-                  process.exit(0);
-                }
-              }
-            }
-          }
-
-          const devChanged = JSON.stringify(basePkg.devDependencies ?? null) !== JSON.stringify(headPkg.devDependencies ?? null);
-          const titleOrBranchHintsDev =
-            /dev-dependencies|devdependencies/i.test(pr.title ?? "") ||
-            /dev-dependencies/i.test(pr.head?.ref ?? "");
-          if (!devChanged && !titleOrBranchHintsDev) {
-            console.error(`Gate 4 blocked: PR #${prNumber} does not show a devDependencies update.`);
-            process.exit(0);
-          }
-
-          if (eventName === "pull_request") {
-            console.log(`Pre-check passed for PR #${prNumber}; waiting for CI workflow_run completion to auto-merge.`);
-            process.exit(0);
-          }
-
-          // Gate 5: Verify matching CI workflow_run jobs & HEAD_SHA check-runs all succeeded
-          const runId = process.env.RUN_ID_EVENT;
-          const runHeadSha = process.env.RUN_HEAD_SHA;
-          if (!runId || !runHeadSha || runHeadSha !== headSha) {
-            console.error(`Gate 5 failed: CI run SHA (${runHeadSha}) does not match PR HEAD SHA (${headSha}).`);
-            process.exit(1);
-          }
-
-          const jobsResp = await ghGet(`/repos/${repo}/actions/runs/${runId}/jobs?per_page=100`);
-          const jobs = jobsResp.jobs ?? [];
-          if (jobs.length === 0) {
-            console.error(`Gate 5 failed: CI run ${runId} reported zero jobs.`);
-            process.exit(1);
-          }
-          for (const job of jobs) {
-            if (job.status !== "completed" || job.conclusion !== "success") {
-              console.error(`Gate 5 failed: CI job "${job.name}" did not succeed (${job.status}/${job.conclusion}).`);
-              process.exit(1);
-            }
-          }
-
-          const checkRunsResp = await ghGet(`/repos/${repo}/commits/${headSha}/check-runs?per_page=100`);
-          const ciCheckRuns = (checkRunsResp.check_runs ?? []).filter((cr) =>
-            String(cr.name ?? "").startsWith("Verify (")
-          );
-          if (ciCheckRuns.length === 0) {
-            console.error(`Gate 5 failed: no CI matrix check-runs found on ${headSha}.`);
-            process.exit(1);
-          }
-          for (const cr of ciCheckRuns) {
-            if (cr.status !== "completed" || cr.conclusion !== "success") {
-              console.error(`Gate 5 failed: check-run "${cr.name}" is ${cr.status}/${cr.conclusion}.`);
-              process.exit(1);
-            }
-          }
-
-          console.log(`All 5 gates passed for PR #${prNumber} (${headSha}). Enabling squash auto-merge...`);
-          try {
-            execFileSync("gh", ["pr", "merge", String(prNumber), "--repo", repo, "--squash", "--auto"], {
-              encoding: "utf8",
-              stdio: ["ignore", "pipe", "pipe"]
-            });
-            console.log(`Auto-merge enabled for PR #${prNumber}.`);
-          } catch (err) {
-            const stderr = err && typeof err === "object" && "stderr" in err ? String(err.stderr) : "";
-            const stdout = err && typeof err === "object" && "stdout" in err ? String(err.stdout) : "";
-            const combined = `${stdout}\n${stderr}`;
-            if (/clean status|already mergeable/i.test(combined)) {
-              console.log(`PR #${prNumber} is already in clean status; merging directly with squash...`);
-              execFileSync("gh", ["pr", "merge", String(prNumber), "--repo", repo, "--squash"], {
-                stdio: "inherit"
-              });
-            } else {
-              console.error(combined || (err instanceof Error ? err.message : String(err)));
-              process.exit(1);
-            }
-          }
+          await evaluateAndMaybeMergePr(pr);
           EOF
