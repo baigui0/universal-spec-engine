@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -289,7 +289,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js lts/*
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "lts/*"
           cache: npm
@@ -488,7 +488,7 @@ jobs:
 
       - name: Setup Node.js 24
         if: steps.gate.outputs.should_run == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
