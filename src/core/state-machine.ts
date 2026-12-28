@@ -8,6 +8,7 @@ import {
   BuildContractSchema,
   DecodeContractSchema,
   InterrogateContractSchema,
+  LastRuntimeVerificationSummarySchema,
   LegacyBlueprintContractSchema,
   PHASE_ORDER,
   ProjectHandleSchema,
@@ -1003,7 +1004,7 @@ export class ProjectStateMachine {
             ]
           : state.history;
 
-      const { taskGraph: _tg, build: _b, ...strippedState } = state;
+      const { taskGraph: _tg, build: _b, lastRuntimeVerification: _lrv, ...strippedState } = state;
       const baseState = isBlueprintChanged(state.blueprint, parsedBlueprint.data)
         ? strippedState
         : state;
@@ -1100,6 +1101,60 @@ export class ProjectStateMachine {
         updatedAt: now,
         taskGraph: parsedTaskGraph.data,
         history: nextHistory
+      });
+
+      const targetPath = await resolveSafeStatePath(this.dataDir, validHandle, this.fsHooks);
+      await atomicWriteJson(targetPath, updatedState);
+      return updatedState;
+    });
+  }
+
+  public async recordRuntimeVerification(
+    handle: unknown,
+    summaryInput: unknown
+  ): Promise<ProjectState> {
+    const parsedHandle = ProjectHandleSchema.safeParse(handle);
+    if (!parsedHandle.success) {
+      throw new StateMachineError(
+        "INVALID_HANDLE",
+        `Invalid project handle: ${parsedHandle.error.issues[0]?.message ?? "must be a lowercase UUIDv4."}`
+      );
+    }
+
+    const parsedSummary = LastRuntimeVerificationSummarySchema.safeParse(summaryInput);
+    if (!parsedSummary.success) {
+      throw new StateMachineError(
+        "CONTRACT_VALIDATION_FAILED",
+        `Runtime verification summary validation failed: ${parsedSummary.error.message}`
+      );
+    }
+
+    const validHandle = parsedHandle.data;
+    return this.withHandleLock(validHandle, async () => {
+      const state = await this.readStateFromDisk(validHandle);
+      if (state.currentPhase !== "BUILD") {
+        throw new StateMachineError(
+          "GATE_BLOCKED",
+          `Cannot record runtime verification while project is in phase ${state.currentPhase}; reach BUILD phase first.`
+        );
+      }
+
+      if (
+        parsedSummary.data.blueprintHash !== undefined &&
+        isBlueprintContractV1(state.blueprint) &&
+        parsedSummary.data.blueprintHash !== state.blueprint.blueprintHash
+      ) {
+        throw new StateMachineError(
+          "GATE_BLOCKED",
+          `Runtime verification blueprintHash (${parsedSummary.data.blueprintHash}) is stale compared to project blueprintHash (${state.blueprint.blueprintHash}).`
+        );
+      }
+
+      const now = new Date().toISOString();
+      const updatedState = ProjectStateSchema.parse({
+        ...state,
+        updatedAt: now,
+        lastRuntimeVerification: parsedSummary.data
       });
 
       const targetPath = await resolveSafeStatePath(this.dataDir, validHandle, this.fsHooks);
@@ -1236,7 +1291,7 @@ export class ProjectStateMachine {
             }
           }
 
-          const { taskGraph: _tg, build: _b, ...strippedState } = state;
+          const { taskGraph: _tg, build: _b, lastRuntimeVerification: _lrv, ...strippedState } = state;
           const baseState = isBlueprintChanged(state.blueprint, parsed.data)
             ? strippedState
             : state;

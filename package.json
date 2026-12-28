@@ -1,7 +1,7 @@
 {
   "name": "universal-spec-engine",
-  "version": "1.0.0",
-  "description": "Hardened, deterministic MCP architecture & spec-driven verification engine across 8 software categories.",
+  "version": "1.1.0",
+  "description": "Hardened, deterministic 11-tool MCP architecture & spec-driven verification engine with closed-loop static drift checks and live CDP runtime/UI verification across 8 software categories.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -37,7 +37,10 @@
     "architecture",
     "drift-detection",
     "openapi",
-    "typescript"
+    "typescript",
+    "cdp",
+    "runtime-verification",
+    "ui-verification"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

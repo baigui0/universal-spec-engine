@@ -65,6 +65,46 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Verify version parity
+        run: |
+          node --input-type=module - <<'EOF'
+          import { spawnSync } from "node:child_process";
+          import { readFileSync } from "node:fs";
+
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
+          const pkgVersion = pkg.version;
+          const lockVersion = lock.version;
+          const lockRootVersion = lock.packages?.[""]?.version;
+
+          const cli = spawnSync(process.execPath, ["dist/index.js", "--version"], {
+            encoding: "utf8"
+          });
+          if (cli.status !== 0) {
+            console.error(`dist/index.js --version exited with status ${cli.status}: ${cli.stderr}`);
+            process.exit(1);
+          }
+
+          const cliOutput = `${cli.stdout ?? ""}${cli.stderr ?? ""}`.trim();
+          const expectedCliOutput = `${pkg.name} ${pkgVersion}`;
+
+          if (
+            pkgVersion !== lockVersion ||
+            pkgVersion !== lockRootVersion ||
+            cliOutput !== expectedCliOutput
+          ) {
+            console.error("Version parity check failed:", {
+              packageJson: pkgVersion,
+              packageLock: lockVersion,
+              packageLockRoot: lockRootVersion,
+              cliOutput,
+              expectedCliOutput
+            });
+            process.exit(1);
+          }
+          console.log(`Verified version parity: ${expectedCliOutput}`);
+          EOF
+
       - name: Static audit
         run: npm run audit:static
 
@@ -85,7 +125,10 @@ jobs:
             "README.md",
             "dist/index.js",
             "dist/server.js",
-            "dist/core/data-dir.js"
+            "dist/core/data-dir.js",
+            "dist/core/browser-discovery.js",
+            "dist/core/cdp-ui-probe.js",
+            "dist/core/runtime-verifier.js"
           ];
           for (const req of required) {
             if (!files.includes(req)) {

@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const ENGINE_NAME = "universal-spec-engine";
-export const ENGINE_VERSION = "1.0.0";
+export const ENGINE_VERSION = "1.1.0";
 
 export const PHASE_ORDER = [
   "DECODE",
@@ -357,6 +357,83 @@ export const PhaseHistoryEntrySchema = z.strictObject({
 });
 export type PhaseHistoryEntry = z.infer<typeof PhaseHistoryEntrySchema>;
 
+export const MAX_RUNTIME_PROBE_ROUTES = 6;
+
+export const ALLOWLISTED_CHECK_TASKS = [
+  "typecheck",
+  "lint",
+  "build",
+  "test",
+  "test:unit",
+  "test:e2e"
+] as const;
+export const ALLOWLISTED_SERVER_SCRIPTS = ["preview", "start", "dev"] as const;
+export const ALLOWLISTED_TASKS = [
+  ...ALLOWLISTED_CHECK_TASKS,
+  ...ALLOWLISTED_SERVER_SCRIPTS
+] as const;
+
+export type AllowlistedCheckTask = (typeof ALLOWLISTED_CHECK_TASKS)[number];
+export type StartScriptName = (typeof ALLOWLISTED_SERVER_SCRIPTS)[number];
+export type AllowlistedTaskName = (typeof ALLOWLISTED_TASKS)[number];
+
+export const RuntimeModeSchema = z.enum(["auto", "web-ui", "api", "cli", "compile-only"]);
+export type RuntimeMode = z.infer<typeof RuntimeModeSchema>;
+
+export const ResolvedRuntimeModeSchema = z.enum(["web-ui", "api", "cli", "compile-only"]);
+export type ResolvedRuntimeMode = z.infer<typeof ResolvedRuntimeModeSchema>;
+
+export const RuntimeEcosystemSchema = z.enum([
+  "node",
+  "python",
+  "rust",
+  "go",
+  "java",
+  "dotnet",
+  "unknown"
+]);
+export type EcosystemKind = z.infer<typeof RuntimeEcosystemSchema>;
+
+export const RuntimeVerdictSchema = z.enum(["PASS", "WARN", "FAIL"]);
+export type RuntimeVerdict = z.infer<typeof RuntimeVerdictSchema>;
+
+export const RuntimeBrowserStatusSchema = z.enum(["found", "not_found", "skipped"]);
+export type BrowserStatus = z.infer<typeof RuntimeBrowserStatusSchema>;
+
+export const RuntimeBrowserSourceSchema = z.enum([
+  "env_override",
+  "os_standard",
+  "playwright_cache",
+  "puppeteer_cache",
+  "custom"
+]);
+
+export const RuntimeBrowserNameSchema = z.enum([
+  "chrome",
+  "edge",
+  "chromium",
+  "brave",
+  "unknown"
+]);
+
+export const LastRuntimeVerificationSummarySchema = z.strictObject({
+  verdict: RuntimeVerdictSchema,
+  mode: ResolvedRuntimeModeSchema,
+  checkedAt: z.iso.datetime(),
+  runtimeCheckHash: z
+    .string()
+    .regex(SHA256_HEX_REGEX, "runtimeCheckHash must be a 64-character lowercase hex SHA-256."),
+  blueprintHash: z
+    .string()
+    .regex(SHA256_HEX_REGEX, "blueprintHash must be a 64-character lowercase hex SHA-256.")
+    .optional(),
+  readyToDeclareDone: z.boolean(),
+  serverUrlUsed: z.string().trim().min(1).nullable(),
+  browserStatus: RuntimeBrowserStatusSchema,
+  blockingFailureCount: z.number().int().nonnegative()
+});
+export type LastRuntimeVerificationSummary = z.infer<typeof LastRuntimeVerificationSummarySchema>;
+
 export const ProjectStateSchema = z.strictObject({
   schemaVersion: z.literal(1),
   projectHandle: ProjectHandleSchema,
@@ -369,6 +446,7 @@ export const ProjectStateSchema = z.strictObject({
   blueprint: z.union([BlueprintContractSchema, LegacyBlueprintContractSchema]).optional(),
   taskGraph: TaskGraphContractSchema.optional(),
   build: BuildContractSchema.optional(),
+  lastRuntimeVerification: LastRuntimeVerificationSummarySchema.optional(),
   history: z.array(PhaseHistoryEntrySchema)
 });
 export type ProjectState = z.infer<typeof ProjectStateSchema>;
@@ -470,3 +548,87 @@ export type DriftReportContract = z.infer<typeof DriftReportContractSchema>;
 export function isDriftReportContractV1(r: unknown): r is DriftReportContract {
   return DriftReportContractSchema.safeParse(r).success;
 }
+
+export const TaskRunRecordSchema = z.strictObject({
+  task: z.enum([...ALLOWLISTED_TASKS, "cli_smoke"]),
+  status: z.enum(["PASS", "FAIL"]),
+  exitCode: z.number().int().nullable(),
+  timedOut: z.boolean(),
+  durationMs: z.number().nonnegative(),
+  logTail: z.string()
+});
+export type TaskRunRecord = z.infer<typeof TaskRunRecordSchema>;
+
+export const RouteTelemetrySchema = z.strictObject({
+  route: z.string().min(1),
+  url: z.string().min(1),
+  finalUrl: z.string(),
+  httpStatus: z.number().int().nullable(),
+  externalRedirectUrl: z.string().nullable(),
+  cdpStatus: z.enum(["PASS", "WARN", "FAIL", "SKIPPED"]),
+  hydrated: z.boolean().nullable(),
+  blankDom: z.boolean().nullable(),
+  horizontalOverflow: z.boolean().nullable(),
+  frameworkErrorOverlay: z.string().nullable(),
+  consoleErrors: z.array(z.string()),
+  runtimeExceptions: z.array(z.string()),
+  failedAssetsCount: z.number().int().nonnegative(),
+  serverErrorsCount: z.number().int().nonnegative(),
+  clickedControlsCount: z.number().int().nonnegative(),
+  durationMs: z.number().nonnegative()
+});
+export type RouteTelemetry = z.infer<typeof RouteTelemetrySchema>;
+
+export const ManualChecklistItemSchema = z.strictObject({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  step: z.string().min(1)
+});
+export type ManualChecklistItem = z.infer<typeof ManualChecklistItemSchema>;
+
+export const VerifyRuntimeExecutionInputSchema = z.strictObject({
+  projectHandle: ProjectHandleSchema.optional(),
+  workspacePath: z.string().trim().min(1).max(1024),
+  mode: RuntimeModeSchema.default("auto"),
+  routes: z
+    .array(z.string().trim().min(1).max(240))
+    .min(1)
+    .max(MAX_RUNTIME_PROBE_ROUTES)
+    .default(["/"]),
+  healthPath: z.string().trim().min(1).max(240).default("/"),
+  serverUrl: z.string().trim().min(1).optional(),
+  startScript: z.enum(ALLOWLISTED_SERVER_SCRIPTS).optional(),
+  interactiveSmoke: z.boolean().default(true),
+  skipBuild: z.boolean().default(false),
+  skipTests: z.boolean().default(false),
+  strict: z.boolean().default(false)
+});
+export type VerifyRuntimeExecutionInput = z.infer<typeof VerifyRuntimeExecutionInputSchema>;
+
+export const VerifyRuntimeExecutionReportSchema = z.strictObject({
+  projectHandle: ProjectHandleSchema.nullable(),
+  ecosystem: RuntimeEcosystemSchema,
+  requestedMode: RuntimeModeSchema,
+  resolvedMode: ResolvedRuntimeModeSchema,
+  verdict: RuntimeVerdictSchema,
+  readyToDeclareDone: z.boolean(),
+  browserStatus: RuntimeBrowserStatusSchema,
+  browserUsed: z
+    .strictObject({
+      executablePath: z.string().min(1),
+      source: RuntimeBrowserSourceSchema,
+      browserName: RuntimeBrowserNameSchema
+    })
+    .nullable(),
+  serverUrlUsed: z.string().trim().min(1).nullable(),
+  tasks: z.array(TaskRunRecordSchema),
+  routes: z.array(RouteTelemetrySchema),
+  manualChecklist: z.array(ManualChecklistItemSchema),
+  blockingFailures: z.array(z.string()),
+  warnings: z.array(z.string()),
+  fixDirectives: z.array(z.string()),
+  runtimeCheckHash: z
+    .string()
+    .regex(SHA256_HEX_REGEX, "runtimeCheckHash must be a 64-character lowercase hex SHA-256.")
+});
+export type VerifyRuntimeExecutionReport = z.infer<typeof VerifyRuntimeExecutionReportSchema>;

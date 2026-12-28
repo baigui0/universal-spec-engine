@@ -121,7 +121,7 @@ universal-spec-engine [--data-dir <path> | --data-dir=<path>] [--help | -h] [--v
 | `--data-dir <path>`, `--data-dir=<path>` | Explicit override for persisted project state directory |
 | `SPEC_ENGINE_DATA_DIR` | Environment override (used when `--data-dir` is not supplied) |
 | `-h`, `--help` | Print CLI usage, environment variables, and default OS storage paths |
-| `-v`, `--version` | Print `universal-spec-engine 1.0.0` and exit |
+| `-v`, `--version` | Print `universal-spec-engine 1.1.0` and exit |
 
 **Data Directory Precedence** (never defaults to `process.cwd()`):
 1. `--data-dir` CLI flag
@@ -135,13 +135,13 @@ universal-spec-engine [--data-dir <path> | --data-dir=<path>] [--help | -h] [--v
 
 ---
 
-## 10-Tool MCP Surface (`[0..9]`)
+## 11-Tool MCP Surface (`[0..10]`)
 
 | # | Tool Name | Lifecycle Phase | Behavior | Purpose |
 | --- | --- | --- | --- | --- |
 | 0 | `init_project` | `DECODE` | Mutating | Create a project from a `DecodeContract` and return its UUIDv4 handle and gate status |
 | 1 | `run_stack_research` | `DECODE -> RESEARCH` | Mutating | Verify stack candidates against live/docs/contract adapters and persist `VerifiedStackManifest` |
-| 2 | `get_project_state` | Any | Read-only | Inspect persisted project state, hashes, and current phase gate blockers |
+| 2 | `get_project_state` | Any | Read-only | Inspect persisted project state, hashes, `lastRuntimeVerification`, and current phase gate blockers |
 | 3 | `get_role_panel` | Any | Read-only | Select a deterministic domain- & stack-adaptive senior engineering role panel |
 | 4 | `resolve_blocking_issue` | `RESEARCH` | Mutating | Record an auditable resolution note (`>=10` chars) for a specific research blocker |
 | 5 | `run_interrogation_round` | `RESEARCH -> INTERROGATE` | Mutating | Execute adaptive clarification rounds (1–3) via MCP Form Elicitation or manual fallback |
@@ -149,6 +149,9 @@ universal-spec-engine [--data-dir <path> | --data-dir=<path>] [--help | -h] [--v
 | 7 | `compile_blueprint` | `INTERROGATE -> BLUEPRINT` | Mutating | Compile strict EARS requirements, OpenSpec deltas, `SPEC.md`, and `CONSTITUTION.md` |
 | 8 | `compile_tasks` | `BLUEPRINT -> BUILD` | Mutating | Compile a cycle-free, wave-scheduled Kahn DAG (`TASKS.json` & `tasks.md`) with file ownership |
 | 9 | `verify_build_conformance` | `VERIFY` | Read-only | Audit Git diff/files, symlinks, sensitive configs, root deps, and hygiene against locked contracts |
+| 10 | `verify_runtime_execution` | `VERIFY` (Final Gate) | Mutating (Loopback) | Run allowlisted build/tests, boot on loopback, and verify Web UIs via zero-download Chromium/Chrome/Edge CDP |
+
+> **Troubleshooting (`verify_runtime_execution`):** Launching headless Chrome/Edge inside an OS-restricted shell sandbox can fail with a Crashpad exit error. Run `universal-spec-engine` as a normal unsandboxed MCP server process.
 
 ---
 
@@ -160,6 +163,7 @@ universal-spec-engine [--data-dir <path> | --data-dir=<path>] [--help | -h] [--v
 - **EARS & Markdown Injection Defense:** Validates all 6 EARS patterns, rejects vague qualifiers, strips dangerous HTML/URI schemes and host paths before compiling `SPEC.md` / `CONSTITUTION.md`.
 - **Wave-Level Kahn DAG File Ownership:** Enforces cycle-free dependency ordering and non-overlapping file whitelists within parallel waves.
 - **Lock-Free Read-Only Git Drift Verification:** Inspects workspace changes via `git` / filesystem checks without mutating the repository or creating lock files.
+- **Closed-Loop Static + Live Runtime/UI Gate (`verify_build_conformance` -> `verify_runtime_execution`):** After static conformance passes, `verify_runtime_execution` runs a secret-stripped allowlisted build/test runner (`build`, `typecheck`, `lint`, `test`), boots the app strictly on loopback, and inspects Web UIs over raw CDP using zero-download Chromium/Chrome/Edge auto-discovery (with `401/403` auth and `/favicon.ico` tolerance), persisting `lastRuntimeVerification` in project state.
 
 ---
 

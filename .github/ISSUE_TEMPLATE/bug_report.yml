@@ -63,6 +63,49 @@ body:
     validations:
       required: true
 
+  - type: dropdown
+    id: runtime-mode
+    attributes:
+      label: verify_runtime_execution Mode
+      description: If applicable, which mode was used for `verify_runtime_execution`?
+      options:
+        - N/A
+        - auto
+        - web-ui
+        - api
+        - cli
+        - compile-only
+    validations:
+      required: false
+
+  - type: dropdown
+    id: runtime-verdict
+    attributes:
+      label: verify_runtime_execution Verdict
+      description: If applicable, what verdict did `verify_runtime_execution` return?
+      options:
+        - N/A
+        - PASS
+        - WARN
+        - FAIL
+    validations:
+      required: false
+
+  - type: dropdown
+    id: detected-browser
+    attributes:
+      label: Detected Local Browser
+      description: Which local browser or cache did `verify_runtime_execution` detect (if applicable)?
+      options:
+        - N/A
+        - Chrome
+        - Edge
+        - Chromium
+        - Playwright/Puppeteer cache
+        - None
+    validations:
+      required: false
+
   - type: textarea
     id: repro-steps
     attributes:

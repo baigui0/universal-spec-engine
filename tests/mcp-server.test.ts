@@ -3,7 +3,7 @@ import type dns from "node:dns";
 import { EventEmitter } from "node:events";
 import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { mkdirSync, writeFileSync } from "node:fs";
-import type http from "node:http";
+import http from "node:http";
 import type https from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1233,7 +1233,8 @@ describe("MCP server spawned stdio JSON-RPC handshake", () => {
         "inspect_workspace",
         "compile_blueprint",
         "compile_tasks",
-        "verify_build_conformance"
+        "verify_build_conformance",
+        "verify_runtime_execution"
       ]);
 
       // 4. tools/call init_project
@@ -3939,5 +3940,305 @@ describe("MCP server spawned stdio JSON-RPC handshake", () => {
     ).toBe(true);
 
     await server.close();
+  });
+
+  it("runs verify_runtime_execution (loopback api + cold restart persistence) and enforces error/progress isolation", async () => {
+    const dataDir = await makeTempDir();
+    const workspaceDir = await makeTempDir();
+    writeFileSync(
+      path.join(workspaceDir, "package.json"),
+      JSON.stringify({ name: "runtime-mcp-app", dependencies: { zod: "^4.6.7" } }),
+      "utf8"
+    );
+
+    const createDeps = () => {
+      const stateMachine = new ProjectStateMachine({ dataDir });
+      const httpClient = createMockHttpClient((_reqPath, hostname) => {
+        if (hostname === "api.deps.dev") {
+          return {
+            statusCode: 200,
+            body: {
+              versionKey: { system: "NPM", name: "zod", version: "4.6.7" },
+              isDeprecated: false,
+              licenses: ["MIT"],
+              advisoryKeys: []
+            }
+          };
+        }
+        if (hostname === "api.osv.dev") {
+          return { statusCode: 200, body: { vulns: [] } };
+        }
+        return { statusCode: 404, body: {} };
+      });
+      const registry = createDefaultAdapterRegistry(httpClient);
+      return { stateMachine, httpClient, registry, dataDir };
+    };
+
+    const server1 = createSpecEngineServer(createDeps());
+    const [clientTransport1, serverTransport1] = InMemoryTransport.createLinkedPair();
+    await server1.connect(serverTransport1);
+    await clientTransport1.start();
+    const client1 = new InProcessJsonRpcClient(clientTransport1);
+
+    await client1.request("initialize", {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "vitest-runtime-mcp", version: "1.1.0" }
+    });
+    await client1.notify("notifications/initialized");
+
+    const initResp = await client1.request("tools/call", {
+      name: "init_project",
+      arguments: {
+        goal: "Verify runtime execution MCP tool and persistence",
+        domain: "cli_tool",
+        targetPlatforms: ["node"],
+        stackCandidates: [{ ecosystem: "npm", name: "zod", version: "4.6.7" }],
+        track: "quick"
+      }
+    });
+    const handle = (
+      initResp.result as { structuredContent: { projectHandle: string } }
+    ).structuredContent.projectHandle;
+
+    await client1.request("tools/call", {
+      name: "run_stack_research",
+      arguments: { projectHandle: handle }
+    });
+    await client1.request("tools/call", {
+      name: "run_interrogation_round",
+      arguments: {
+        projectHandle: handle,
+        roundNumber: 1,
+        answers: {
+          "cli-output-contract": "json-stdout-stderr-logs",
+          "primary-scope-non-goals": "Runtime verification test",
+          "stack-version-pinning": true
+        }
+      }
+    });
+    const bpResp = await client1.request("tools/call", {
+      name: "compile_blueprint",
+      arguments: {
+        handle,
+        requirements: [
+          {
+            id: "REQ-001",
+            title: "Loopback Health",
+            pattern: "ubiquitous",
+            statement: "The service SHALL respond HTTP 200 on loopback health.",
+            verificationOracle: "Loopback GET / returns HTTP 200."
+          }
+        ]
+      }
+    });
+    const bpOut = (
+      bpResp.result as {
+        structuredContent: {
+          blueprintHash: string;
+          manifestHash: string;
+          blueprint: { stackLock: unknown[] };
+        };
+      }
+    ).structuredContent;
+
+    // 1. Pre-BUILD phase gate must reject cleanly with isError: true
+    const preBuildRt = await client1.request("tools/call", {
+      name: "verify_runtime_execution",
+      arguments: {
+        projectHandle: handle,
+        workspacePath: workspaceDir,
+        mode: "compile-only",
+        skipBuild: true,
+        skipTests: true
+      }
+    });
+    const preBuildErr = preBuildRt.result as { isError: boolean; content: Array<{ text: string }> };
+    expect(preBuildErr.isError).toBe(true);
+    expect(JSON.parse(preBuildErr.content[0]?.text ?? "{}").error.code).toBe("GATE_BLOCKED");
+
+    await client1.request("tools/call", { name: "compile_tasks", arguments: { handle } });
+
+    // 2. Negative guards: unknown projectHandle, non-loopback serverUrl, missing workspacePath
+    const unknownResp = await client1.request("tools/call", {
+      name: "verify_runtime_execution",
+      arguments: {
+        projectHandle: "00000000-0000-4000-8000-000000000000",
+        workspacePath: workspaceDir,
+        mode: "compile-only",
+        skipBuild: true,
+        skipTests: true
+      }
+    });
+    const unknownRes = unknownResp.result as { isError: boolean; content: Array<{ text: string }> };
+    expect(unknownRes.isError).toBe(true);
+    expect(JSON.parse(unknownRes.content[0]?.text ?? "{}").error.code).toBe("PROJECT_NOT_FOUND");
+    expect(unknownRes.content[0]?.text).not.toContain(dataDir);
+
+    const nonLoopbackResp = await client1.request("tools/call", {
+      name: "verify_runtime_execution",
+      arguments: {
+        projectHandle: handle,
+        workspacePath: workspaceDir,
+        mode: "api",
+        serverUrl: "https://example.com",
+        skipBuild: true,
+        skipTests: true
+      }
+    });
+    const nonLoopbackRes = nonLoopbackResp.result as {
+      isError: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(nonLoopbackRes.isError).toBe(true);
+    expect(JSON.parse(nonLoopbackRes.content[0]?.text ?? "{}").error.code).toBe("INVALID_INPUT");
+
+    const missingWsPath = path.join(dataDir, "nonexistent-secret-ws");
+    const badWsResp = await client1.request("tools/call", {
+      name: "verify_runtime_execution",
+      arguments: {
+        projectHandle: handle,
+        workspacePath: missingWsPath,
+        mode: "compile-only",
+        skipBuild: true,
+        skipTests: true
+      }
+    });
+    const badWsRes = badWsResp.result as { isError: boolean; content: Array<{ text: string }> };
+    expect(badWsRes.isError).toBe(true);
+    expect(JSON.parse(badWsRes.content[0]?.text ?? "{}").error.code).toBe("INVALID_WORKSPACE");
+    expect(badWsRes.content[0]?.text).not.toContain("nonexistent-secret-ws");
+    expect(badWsRes.content[0]?.text).toContain("[redacted-path]");
+
+    // 3. Offline loopback HTTP server success + benign progress sink failure isolation
+    const loopbackServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => loopbackServer.listen(0, "127.0.0.1", resolve));
+    const port = (loopbackServer.address() as { port: number }).port;
+    const serverUrl = `http://127.0.0.1:${port}`;
+
+    const origSend = serverTransport1.send.bind(serverTransport1);
+    serverTransport1.send = async (msg, options) => {
+      if ("method" in msg && msg.method === "notifications/progress") {
+        throw new Error(`Progress sink failed at ${path.join(dataDir, "sink-pipe")}`);
+      }
+      return origSend(msg, options);
+    };
+
+    const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const stderrChunks: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    });
+
+    let rtOut: {
+      verdict: string;
+      resolvedMode: string;
+      readyToDeclareDone: boolean;
+      runtimeCheckHash: string;
+      lastRuntimeVerification: {
+        verdict: string;
+        mode: string;
+        checkedAt: string;
+        runtimeCheckHash: string;
+        blueprintHash?: string;
+        readyToDeclareDone: boolean;
+        serverUrlUsed: string | null;
+        browserStatus: string;
+        blockingFailureCount: number;
+      };
+    };
+    try {
+      const rtResp = await client1.request("tools/call", {
+        name: "verify_runtime_execution",
+        arguments: {
+          projectHandle: handle,
+          workspacePath: workspaceDir,
+          mode: "api",
+          serverUrl,
+          routes: ["/health"],
+          skipBuild: true,
+          skipTests: true
+        },
+        _meta: { progressToken: "rt-progress-err-1" }
+      });
+      expect(rtResp.error).toBeUndefined();
+      const rtResult = rtResp.result as {
+        isError?: boolean;
+        structuredContent: typeof rtOut;
+      };
+      expect(rtResult.isError).not.toBe(true);
+      rtOut = rtResult.structuredContent;
+      expect(stdoutSpy).not.toHaveBeenCalled();
+    } finally {
+      stdoutSpy.mockRestore();
+      stderrSpy.mockRestore();
+      await new Promise<void>((resolve) => loopbackServer.close(() => resolve()));
+    }
+
+    expect(stderrChunks.join("")).toContain("Progress notification failed:");
+    expect(stderrChunks.join("")).not.toContain("sink-pipe");
+    expect(stderrChunks.join("")).toContain("[redacted-path]");
+    expect(rtOut.verdict).toBe("PASS");
+    expect(rtOut.resolvedMode).toBe("api");
+    expect(rtOut.readyToDeclareDone).toBe(true);
+    expect(rtOut.runtimeCheckHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(rtOut.lastRuntimeVerification).toMatchObject({
+      verdict: "PASS",
+      mode: "api",
+      runtimeCheckHash: rtOut.runtimeCheckHash,
+      blueprintHash: bpOut.blueprintHash,
+      readyToDeclareDone: true,
+      serverUrlUsed: serverUrl,
+      browserStatus: "skipped",
+      blockingFailureCount: 0
+    });
+
+    await server1.close();
+
+    // 4. Cold server restart preserves lastRuntimeVerification & untouched hashes/stackLock
+    const server2 = createSpecEngineServer(createDeps());
+    const [clientTransport2, serverTransport2] = InMemoryTransport.createLinkedPair();
+    await server2.connect(serverTransport2);
+    await clientTransport2.start();
+    const client2 = new InProcessJsonRpcClient(clientTransport2);
+
+    await client2.request("initialize", {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "vitest-runtime-cold", version: "1.1.0" }
+    });
+    await client2.notify("notifications/initialized");
+
+    const stateResp = await client2.request("tools/call", {
+      name: "get_project_state",
+      arguments: { projectHandle: handle }
+    });
+    expect(stateResp.error).toBeUndefined();
+    const stateOut = (
+      stateResp.result as {
+        structuredContent: {
+          currentPhase: string;
+          lastRuntimeVerification?: typeof rtOut.lastRuntimeVerification;
+          state: {
+            research?: { manifestHash: string };
+            blueprint?: { blueprintHash: string; stackLock: unknown[] };
+            lastRuntimeVerification?: typeof rtOut.lastRuntimeVerification;
+          };
+        };
+      }
+    ).structuredContent;
+
+    expect(stateOut.currentPhase).toBe("BUILD");
+    expect(stateOut.lastRuntimeVerification).toEqual(rtOut.lastRuntimeVerification);
+    expect(stateOut.state.lastRuntimeVerification).toEqual(rtOut.lastRuntimeVerification);
+    expect(stateOut.state.research?.manifestHash).toBe(bpOut.manifestHash);
+    expect(stateOut.state.blueprint?.blueprintHash).toBe(bpOut.blueprintHash);
+    expect(stateOut.state.blueprint?.stackLock).toEqual(bpOut.blueprint.stackLock);
+
+    await server2.close();
   });
 });

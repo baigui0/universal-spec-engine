@@ -16,11 +16,10 @@ universal-spec-engine/
 ├── scripts/
 │   └── static-audit.mjs      # Zero-dependency static hygiene gate
 ├── src/
-│   ├── version.ts            # Engine name & version constants
 │   ├── index.ts              # MCP server entrypoint (stdio transport)
-│   ├── core/                 # Domain models, state machines, storage, security guards
-│   ├── adapters/             # External API / HTTPS allowlisted clients
-│   └── tools/                # MCP tool definitions & handlers
+│   ├── server.ts             # 11-tool MCP server registration & handlers
+│   ├── core/                 # Domain models (contracts.ts), state machine, security & runtime verifiers
+│   └── adapters/             # External API / HTTPS allowlisted clients
 ├── tests/                    # Vitest test suites
 └── dist/                     # Compiled JS output (gitignored / build artifact)
 ```
@@ -56,6 +55,8 @@ All future modules must enforce these security invariants:
    - Resolved-path traversal guard (`path.resolve` + prefix check against base directory) on every filesystem read/write.
 4. **Stdio Hygiene:**
    - Never write non-JSON-RPC bytes to `stdout`; all diagnostics go to `stderr`.
+5. **11-Tool Lifecycle & Closed-Loop Verification Gate (`verify_build_conformance` -> `verify_runtime_execution`):**
+   - `verify_runtime_execution` is the 11th MCP tool and mandatory final gate after `verify_build_conformance` passes: it uses a secret-stripped allowlisted runner, loopback-only HTTP/server probing with manual redirects, and zero-download Chromium/Chrome/Edge auto-discovery over raw CDP (with `401`/`403` auth and `/favicon.ico` tolerance), persisting `lastRuntimeVerification` atomically without mutating `stackLock`, `manifestHash`, or `blueprintHash`.
 
 ---
 

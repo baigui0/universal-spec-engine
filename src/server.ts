@@ -47,6 +47,7 @@ import {
   DriftVerdictSchema,
   ENGINE_NAME,
   ENGINE_VERSION,
+  LastRuntimeVerificationSummarySchema,
   MAX_BLUEPRINT_ARCHITECTURE_DECISIONS,
   MAX_BLUEPRINT_OUT_OF_SCOPE,
   MAX_BLUEPRINT_PRINCIPLES,
@@ -56,15 +57,28 @@ import {
   PhaseSchema,
   ProjectHandleSchema,
   ProjectStateSchema,
+  ResolvedRuntimeModeSchema,
+  RuntimeVerdictSchema,
   SHA256_HEX_REGEX,
   StackCandidateSchema,
-  TaskGraphContractSchema
+  TaskGraphContractSchema,
+  VerifyRuntimeExecutionInputSchema,
+  VerifyRuntimeExecutionReportSchema,
+  isBlueprintContractV1,
+  type LastRuntimeVerificationSummary
 } from "./core/contracts.js";
+import { CdpProbeError } from "./core/cdp-ui-probe.js";
 import {
   DriftVerifierError,
   MAX_CHANGED_FILES,
   verifyBuildConformance
 } from "./core/drift-verifier.js";
+import {
+  RuntimeVerifierError,
+  verifyRuntimeExecution,
+  type RuntimeProgressEvent,
+  type RuntimeVerifierDeps
+} from "./core/runtime-verifier.js";
 import {
   InterrogationAnswerMapSchema,
   InterrogationError,
@@ -117,6 +131,7 @@ export interface SpecEngineServerDeps {
   readonly registry?: AdapterRegistry | undefined;
   readonly dataDir?: string | undefined;
   readonly maxRetainedTasks?: number | undefined;
+  readonly runtimeVerifierDeps?: RuntimeVerifierDeps | undefined;
 }
 
 const GateStatusSchema = z.strictObject({
@@ -285,7 +300,10 @@ const GetProjectStateInputSchema = z.strictObject({
   projectHandle: ProjectHandleSchema
 });
 
-const GetProjectStateOutputSchema = InitProjectOutputSchema;
+const GetProjectStateOutputSchema = z.strictObject({
+  ...InitProjectOutputSchema.shape,
+  lastRuntimeVerification: LastRuntimeVerificationSummarySchema.optional()
+});
 
 const GetRolePanelInputSchema = z.strictObject({
   projectHandle: ProjectHandleSchema,
@@ -413,6 +431,38 @@ const VerifyBuildConformanceOutputSchema = z.strictObject({
   report: DriftReportContractSchema
 });
 
+const VerifyRuntimeExecutionToolInputSchema = z
+  .strictObject({
+    handle: ProjectHandleSchema.optional(),
+    ...VerifyRuntimeExecutionInputSchema.shape
+  })
+  .refine((data) => data.handle !== undefined || data.projectHandle !== undefined, {
+    message: "Either handle or projectHandle must be provided."
+  });
+
+const VerifyRuntimeExecutionOutputSchema = z.strictObject({
+  projectHandle: ProjectHandleSchema,
+  verdict: RuntimeVerdictSchema,
+  resolvedMode: ResolvedRuntimeModeSchema,
+  readyToDeclareDone: z.boolean(),
+  runtimeCheckHash: z.string().regex(SHA256_HEX_REGEX),
+  blockingFailures: z.array(z.string()),
+  warnings: z.array(z.string()),
+  fixDirectives: z.array(z.string()),
+  lastRuntimeVerification: LastRuntimeVerificationSummarySchema,
+  report: VerifyRuntimeExecutionReportSchema
+});
+
+const RUNTIME_STAGE_PROGRESS: Readonly<Record<RuntimeProgressEvent["stage"], number>> = {
+  validate: 1,
+  detect: 2,
+  tasks: 3,
+  server_boot: 4,
+  probe: 5,
+  cli_smoke: 5,
+  done: 6
+};
+
 function serializeGateStatus(gateStatus: GateStatus): z.infer<typeof GateStatusSchema> {
   return {
     projectHandle: gateStatus.projectHandle,
@@ -495,6 +545,12 @@ export function formatToolError(
   } else if (err instanceof DriftVerifierError) {
     code = err.code;
     message = sanitizeExternalText(stripFilesystemPaths(err.message), 512);
+  } else if (err instanceof RuntimeVerifierError) {
+    code = err.code;
+    message = sanitizeExternalText(stripFilesystemPaths(err.message), 512);
+  } else if (err instanceof CdpProbeError) {
+    code = err.code;
+    message = sanitizeExternalText(stripFilesystemPaths(err.message), 512);
   } else if (err instanceof z.ZodError) {
     code = "VALIDATION_ERROR";
     const issueSummary = err.issues
@@ -559,7 +615,9 @@ function isDomainToolError(err: unknown): boolean {
     err instanceof WorkspaceError ||
     err instanceof BlueprintError ||
     err instanceof TaskGraphError ||
-    err instanceof DriftVerifierError
+    err instanceof DriftVerifierError ||
+    err instanceof RuntimeVerifierError ||
+    err instanceof CdpProbeError
   );
 }
 
@@ -727,7 +785,10 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
           projectHandle: state.projectHandle,
           currentPhase: state.currentPhase,
           state,
-          gateStatus: serializeGateStatus(gateStatus)
+          gateStatus: serializeGateStatus(gateStatus),
+          ...(state.lastRuntimeVerification !== undefined
+            ? { lastRuntimeVerification: state.lastRuntimeVerification }
+            : {})
         };
 
         return {
@@ -934,7 +995,10 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
           projectHandle: state.projectHandle,
           currentPhase: state.currentPhase,
           state,
-          gateStatus: serializeGateStatus(gateStatus)
+          gateStatus: serializeGateStatus(gateStatus),
+          ...(state.lastRuntimeVerification !== undefined
+            ? { lastRuntimeVerification: state.lastRuntimeVerification }
+            : {})
         };
 
         return {
@@ -1316,7 +1380,7 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
     {
       title: "Compile Executable Micro-Task DAG",
       description:
-        "Transform a locked v1 BlueprintContract into a verified, cycle-free, wave-scheduled micro-task DAG (TASKS.json and portable tasks.md), persist TaskGraphContract atomically, and transition BLUEPRINT -> BUILD.",
+        "Transform a locked v1 BlueprintContract into a verified, cycle-free, wave-scheduled micro-task DAG (TASKS.json and portable tasks.md), persist TaskGraphContract atomically, and transition BLUEPRINT -> BUILD. Next: implement tasks, pass verify_build_conformance, then pass verify_runtime_execution before declaring completion.",
       annotations: {
         readOnlyHint: false,
         idempotentHint: true,
@@ -1387,7 +1451,7 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
     {
       title: "Verify Build Drift & Conformance",
       description:
-        "Strictly read-only closed-loop audit of workspace file changes, symlinks, sensitive configs, root dependency manifests, and bounded code hygiene against locked BlueprintContract and TaskGraphContract.",
+        "Strictly read-only closed-loop audit of workspace file changes, symlinks, sensitive configs, root dependency manifests, and bounded code hygiene against locked BlueprintContract and TaskGraphContract. Next: once conformance passes, run verify_runtime_execution as the mandatory final live verification gate before declaring completion.",
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -1441,6 +1505,125 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
         };
       } catch (err: unknown) {
         return formatToolError(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "verify_runtime_execution",
+    {
+      title: "Verify Live Runtime & UI Execution",
+      description:
+        "Mandatory final gate called AFTER verify_build_conformance passes: runs allowlisted build/test tasks with secret-stripped env, boots the app on loopback, and verifies Web UIs via existing headless Chromium/Chrome/Edge CDP. Fix any fixDirectives and re-run until verdict === \"PASS\" and readyToDeclareDone === true before declaring work complete.",
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: false
+      },
+      inputSchema: VerifyRuntimeExecutionToolInputSchema,
+      outputSchema: VerifyRuntimeExecutionOutputSchema
+    },
+    async (args, ctx) => {
+      let progressChain = Promise.resolve();
+      try {
+        ctx.mcpReq.signal.throwIfAborted();
+        if (
+          args.handle !== undefined &&
+          args.projectHandle !== undefined &&
+          args.handle !== args.projectHandle
+        ) {
+          throw new StateMachineError(
+            "INVALID_INPUT",
+            "Conflicting handle and projectHandle values provided."
+          );
+        }
+
+        const targetHandle = args.handle ?? args.projectHandle;
+        if (targetHandle === undefined) {
+          throw new StateMachineError("INVALID_HANDLE", "Project handle is required.");
+        }
+
+        const project = await stateMachine.getProject(targetHandle);
+        if (project.currentPhase !== "BUILD") {
+          throw new StateMachineError(
+            "GATE_BLOCKED",
+            `Runtime verification requires project phase BUILD; current phase is ${project.currentPhase}.`
+          );
+        }
+
+        const onProgress = (event: RuntimeProgressEvent): void => {
+          const step = RUNTIME_STAGE_PROGRESS[event.stage];
+          const safeMsg = sanitizeExternalText(stripFilesystemPaths(event.message), 240);
+          progressChain = progressChain
+            .then(() => emitProgressNotification(ctx, step, 6, `[${event.stage}] ${safeMsg}`))
+            .catch((progressErr: unknown) => {
+              if (!isAbortError(progressErr, ctx.mcpReq.signal) && !ctx.mcpReq.signal.aborted) {
+                const detail = stripFilesystemPaths(
+                  progressErr instanceof Error ? progressErr.message : String(progressErr)
+                );
+                process.stderr.write(`[${ENGINE_NAME}] Progress notification failed: ${detail}\n`);
+              }
+            });
+        };
+
+        const report = await verifyRuntimeExecution(
+          {
+            projectHandle: targetHandle,
+            workspacePath: args.workspacePath,
+            mode: args.mode,
+            routes: args.routes,
+            healthPath: args.healthPath,
+            ...(args.serverUrl !== undefined ? { serverUrl: args.serverUrl } : {}),
+            ...(args.startScript !== undefined ? { startScript: args.startScript } : {}),
+            interactiveSmoke: args.interactiveSmoke,
+            skipBuild: args.skipBuild,
+            skipTests: args.skipTests,
+            strict: args.strict,
+            onProgress
+          },
+          deps?.runtimeVerifierDeps
+        );
+        await progressChain;
+        ctx.mcpReq.signal.throwIfAborted();
+
+        const blueprintHash = isBlueprintContractV1(project.blueprint)
+          ? project.blueprint.blueprintHash
+          : undefined;
+        const summary: LastRuntimeVerificationSummary = {
+          verdict: report.verdict,
+          mode: report.resolvedMode,
+          checkedAt: new Date().toISOString(),
+          runtimeCheckHash: report.runtimeCheckHash,
+          ...(blueprintHash !== undefined ? { blueprintHash } : {}),
+          readyToDeclareDone: report.readyToDeclareDone,
+          serverUrlUsed: report.serverUrlUsed,
+          browserStatus: report.browserStatus,
+          blockingFailureCount: report.blockingFailures.length
+        };
+
+        await stateMachine.recordRuntimeVerification(targetHandle, summary);
+
+        const output = {
+          projectHandle: project.projectHandle,
+          verdict: report.verdict,
+          resolvedMode: report.resolvedMode,
+          readyToDeclareDone: report.readyToDeclareDone,
+          runtimeCheckHash: report.runtimeCheckHash,
+          blockingFailures: report.blockingFailures,
+          warnings: report.warnings,
+          fixDirectives: report.fixDirectives,
+          lastRuntimeVerification: summary,
+          report
+        };
+
+        return {
+          content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
+          structuredContent: output
+        };
+      } catch (err: unknown) {
+        await progressChain;
+        return formatToolError(err, ctx.mcpReq.signal);
       }
     }
   );
