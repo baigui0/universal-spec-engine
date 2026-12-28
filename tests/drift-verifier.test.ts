@@ -30,7 +30,7 @@ import { compileTaskGraph } from "../src/core/task-graph.js";
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix = "use-drift-test-"): string {
-  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }

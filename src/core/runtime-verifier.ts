@@ -262,17 +262,17 @@ function resolveContainedFile(canonicalRoot: string, relativePath: string, throw
 
 function detectWorkspaceProfile(rawWorkspacePath: string): WorkspaceProfile {
   let canonicalRoot: string;
+  let scan: ReturnType<typeof inspectWorkspace>;
   try {
     const validated = validateWorkspaceRootInput(rawWorkspacePath);
     lstatSync(validated);
     canonicalRoot = realpathSync.native(validated);
     if (!statSync(canonicalRoot).isDirectory()) throw new RuntimeVerifierError("INVALID_WORKSPACE", "Workspace path is not a directory.");
+    scan = inspectWorkspace(canonicalRoot);
   } catch (err: unknown) {
     if (err instanceof RuntimeVerifierError) throw err;
     throw new RuntimeVerifierError("INVALID_WORKSPACE", err instanceof Error ? err.message : "Invalid workspace path.", err);
   }
-
-  const scan = inspectWorkspace(canonicalRoot);
   const pkgPath = resolveContainedFile(canonicalRoot, "package.json", true);
   const pkgRaw = pkgPath !== null ? readBoundedTextFile(pkgPath) : null;
   const scripts: Record<string, string> = {};

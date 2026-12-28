@@ -445,6 +445,19 @@ describe("discoverExistingBrowser", () => {
     fs.mkdirSync(path.dirname(pupBin), { recursive: true });
     fs.writeFileSync(pupBin, "pup-chrome");
 
+    const realRoot = fs.realpathSync(root);
+    const scopedFsHooks = {
+      realpathSync: (targetPath: string) => {
+        const resolved = fs.realpathSync(targetPath);
+        if (resolved !== realRoot && !resolved.startsWith(`${realRoot}${path.sep}`)) {
+          throw new Error(`ENOENT: path outside scoped test root: ${targetPath}`);
+        }
+        return resolved;
+      },
+      statSync: fs.statSync,
+      readdirSync: (d: string) => fs.readdirSync(d, { withFileTypes: true })
+    };
+
     const pwResult = discoverExistingBrowser({
       platform: "linux",
       homedir: root,
@@ -452,11 +465,7 @@ describe("discoverExistingBrowser", () => {
         PLAYWRIGHT_BROWSERS_PATH: pwRoot,
         PUPPETEER_CACHE_DIR: pupRoot
       },
-      fsHooks: {
-        realpathSync: fs.realpathSync,
-        statSync: fs.statSync,
-        readdirSync: (d: string) => fs.readdirSync(d, { withFileTypes: true })
-      }
+      fsHooks: scopedFsHooks
     });
     expect(pwResult).toEqual({
       found: true,
@@ -472,11 +481,7 @@ describe("discoverExistingBrowser", () => {
         PLAYWRIGHT_BROWSERS_PATH: path.join(root, "empty-pw"),
         PUPPETEER_CACHE_DIR: pupRoot
       },
-      fsHooks: {
-        realpathSync: fs.realpathSync,
-        statSync: fs.statSync,
-        readdirSync: (d: string) => fs.readdirSync(d, { withFileTypes: true })
-      }
+      fsHooks: scopedFsHooks
     });
     expect(pupOnlyResult).toEqual({
       found: true,

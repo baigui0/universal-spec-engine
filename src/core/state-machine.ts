@@ -168,6 +168,48 @@ function normalizeResolvedPathForComparison(p: string): string {
   return process.platform === "win32" ? p.toLowerCase() : p;
 }
 
+function isWindowsShortNamePath(targetPath: string): boolean {
+  return process.platform === "win32" && /(?:^|[\\/])[^\\/]*~\d+(?:[\\/]|$)/.test(targetPath);
+}
+
+async function assertAncestorsNotSymlink(
+  startDir: string,
+  lstatFn: typeof lstat,
+  stopOnFirstExisting: boolean
+): Promise<void> {
+  let current = startDir;
+  while (true) {
+    try {
+      const ancestorStats = await lstatFn(current);
+      if (ancestorStats.isSymbolicLink()) {
+        throw new StateMachineError(
+          "SYMLINK_REJECTED",
+          `Refusing to access symbolic link ancestor directory at ${current}.`
+        );
+      }
+      if (stopOnFirstExisting) {
+        break;
+      }
+    } catch (err: unknown) {
+      if (err instanceof StateMachineError) {
+        throw err;
+      }
+      if (getErrorCode(err) !== "ENOENT") {
+        throw new StateMachineError(
+          "PERSISTENCE_FAILED",
+          `Failed to inspect ancestor directory metadata at ${current}.`,
+          err
+        );
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+}
+
 async function assertSafeBaseDirectory(
   baseDir: string,
   fsHooks?: StateMachineFsHooks
@@ -204,6 +246,11 @@ async function assertSafeBaseDirectory(
       normalizeResolvedPathForComparison(resolvedReal) !==
       normalizeResolvedPathForComparison(baseDir)
     ) {
+      // Windows 8.3 short names (e.g. RUNNER~1) expand under realpath without being symlinks.
+      if (isWindowsShortNamePath(baseDir)) {
+        await assertAncestorsNotSymlink(path.dirname(baseDir), lstatFn, false);
+        return;
+      }
       throw new StateMachineError(
         "SYMLINK_REJECTED",
         `Data directory ${baseDir} resolves through a symbolic link.`
@@ -212,35 +259,7 @@ async function assertSafeBaseDirectory(
     return;
   }
 
-  let current = path.dirname(baseDir);
-  while (true) {
-    try {
-      const ancestorStats = await lstatFn(current);
-      if (ancestorStats.isSymbolicLink()) {
-        throw new StateMachineError(
-          "SYMLINK_REJECTED",
-          `Refusing to access symbolic link ancestor directory at ${current}.`
-        );
-      }
-      break;
-    } catch (err: unknown) {
-      if (err instanceof StateMachineError) {
-        throw err;
-      }
-      if (getErrorCode(err) !== "ENOENT") {
-        throw new StateMachineError(
-          "PERSISTENCE_FAILED",
-          `Failed to inspect ancestor directory metadata at ${current}.`,
-          err
-        );
-      }
-      const parent = path.dirname(current);
-      if (parent === current) {
-        break;
-      }
-      current = parent;
-    }
-  }
+  await assertAncestorsNotSymlink(path.dirname(baseDir), lstatFn, true);
 }
 
 export async function resolveSafeStatePath(
