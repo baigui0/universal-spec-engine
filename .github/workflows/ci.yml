@@ -113,9 +113,10 @@ jobs:
 
       - name: Verify release tarball contents
         run: |
-          npm pack --dry-run --json | node --input-type=module - <<'EOF'
-          import { readFileSync } from "node:fs";
-          const raw = readFileSync(0, "utf8");
+          PACK_JSON=$(npm pack --dry-run --json)
+          export PACK_JSON
+          node --input-type=module - <<'EOF'
+          const raw = process.env.PACK_JSON ?? "";
           const parsed = JSON.parse(raw);
           const files = (parsed[0]?.files ?? []).map((f) => f.path);
 
