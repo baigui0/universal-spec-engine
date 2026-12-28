@@ -276,6 +276,9 @@ jobs:
     if: always()
     continue-on-error: true
     runs-on: ubuntu-latest
+    outputs:
+      lts_status: ${{ steps.lts_report.outputs.lts_status }}
+      lts_version: ${{ steps.lts_version.outputs.version }}
     permissions:
       contents: read
       issues: write
@@ -319,6 +322,7 @@ jobs:
         run: npm test
 
       - name: Report forward-compatibility status & warn if Node 24 passed but lts/* failed
+        id: lts_report
         if: always()
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -342,6 +346,13 @@ jobs:
           ];
           const failed = checks.filter(([, outcome]) => outcome !== "success").map(([name]) => name);
           const statusLabel = failed.length === 0 ? "PASS" : "WARN (Non-Blocking)";
+
+          if (process.env.GITHUB_OUTPUT) {
+            appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `lts_status=${failed.length === 0 ? "pass" : "fail"}\n`
+            );
+          }
 
           const summaryPath = process.env.GITHUB_STEP_SUMMARY;
           if (summaryPath) {
@@ -525,3 +536,45 @@ jobs:
             process.exit(1);
           }
           EOF
+
+  telegram-audit-alert:
+    name: Telegram Audit Failure Alert
+    needs:
+      - freshness-audit
+      - future-node-lts-check
+    if: >-
+      always() &&
+      (
+        needs.freshness-audit.result == 'failure' ||
+        needs.future-node-lts-check.outputs.lts_status == 'fail'
+      )
+    runs-on: ubuntu-latest
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Notify Telegram on weekly audit or future-Node LTS failure
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          REPO: ${{ github.repository }}
+          NODE24_RESULT: ${{ needs.freshness-audit.result }}
+          LTS_STATUS: ${{ needs.future-node-lts-check.outputs.lts_status }}
+          LTS_VERSION: ${{ needs.future-node-lts-check.outputs.lts_version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured; skipping notification."
+            exit 0
+          fi
+
+          MESSAGE=$(printf '[%s] Weekly Freshness Audit Alert\nNode 24: %s\nFuture Node LTS (%s): %s\nRun: %s' \
+            "${REPO}" "${NODE24_RESULT}" "${LTS_VERSION:-lts/*}" "${LTS_STATUS:-unknown}" "${RUN_URL}")
+
+          curl --silent --show-error --fail --max-time 15 \
+            --output /dev/null \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${MESSAGE}" \
+            --data-urlencode "disable_web_page_preview=true" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"

@@ -1,0 +1,166 @@
+name: Telegram Alerts
+
+on:
+  pull_request_target:
+    branches:
+      - main
+    types:
+      - opened
+      - ready_for_review
+      - labeled
+  workflow_run:
+    workflows:
+      - "CI"
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  pr-manual-review-alert:
+    name: Telegram Manual-Review PR Alert
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.ref == 'main' &&
+      (
+        github.event.action != 'labeled' ||
+        github.event.label.name == 'needs-manual-review' ||
+        github.event.label.name == 'ci'
+      )
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Notify Telegram when Dependabot PR requires manual review
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          EVENT_ACTION: ${{ github.event.action }}
+          ADDED_LABEL: ${{ github.event.label.name }}
+        run: |
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured; skipping notification."
+            exit 0
+          fi
+
+          REASON=$(node --input-type=module - <<'EOF'
+          const labels = new Set(
+            (process.env.PR_LABELS ?? "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          );
+          const title = process.env.PR_TITLE ?? "";
+          const action = process.env.EVENT_ACTION ?? "";
+          const addedLabel = process.env.ADDED_LABEL ?? "";
+
+          const hasManualLabel = labels.has("needs-manual-review") || labels.has("ci");
+          const isRuntimeTitle = /@modelcontextprotocol\/server|\bzod\b/i.test(title);
+          const majorMatch = title.match(/\bfrom\s+[\^~>=<]*v?(\d+)\.\d+\.\d+[^\s]*\s+to\s+[\^~>=<]*v?(\d+)\.\d+\.\d+/i);
+          const isMajorTitle =
+            /\bmajor\b/i.test(title) ||
+            (majorMatch !== null && Number(majorMatch[1]) !== Number(majorMatch[2]));
+
+          if (action === "labeled") {
+            if (addedLabel === "needs-manual-review" || addedLabel === "ci") {
+              process.stdout.write(`Manual review required (label: ${addedLabel})`);
+            }
+            process.exit(0);
+          }
+
+          if (hasManualLabel || isRuntimeTitle || isMajorTitle) {
+            if (isRuntimeTitle) {
+              process.stdout.write("Manual review required (runtime dependency)");
+            } else if (isMajorTitle) {
+              process.stdout.write("Manual review required (major version bump)");
+            } else {
+              process.stdout.write("Manual review required");
+            }
+          }
+          EOF
+          )
+
+          if [ -z "${REASON}" ]; then
+            echo "Routine dev-deps update does not require manual review; skipping Telegram alert."
+            exit 0
+          fi
+
+          MESSAGE=$(printf '[%s] PR #%s: %s\nReason: %s\n%s' \
+            "${REPO}" "${PR_NUMBER}" "${PR_TITLE}" "${REASON}" "${PR_URL}")
+
+          curl --silent --show-error --fail --max-time 15 \
+            --output /dev/null \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${MESSAGE}" \
+            --data-urlencode "disable_web_page_preview=true" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"
+
+  ci-failure-alert:
+    name: Telegram Main CI Failure Alert
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Notify Telegram on main CI failure
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured; skipping notification."
+            exit 0
+          fi
+
+          SHORT_SHA="${HEAD_SHA:0:7}"
+          MESSAGE=$(printf '[%s] CI failed on main\nWorkflow: %s\nCommit: %s\nRun: %s' \
+            "${REPO}" "${WORKFLOW_NAME}" "${SHORT_SHA}" "${RUN_URL}")
+
+          curl --silent --show-error --fail --max-time 15 \
+            --output /dev/null \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${MESSAGE}" \
+            --data-urlencode "disable_web_page_preview=true" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"
+
+  test-ping:
+    name: Telegram Live Connection Test
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Send Telegram test ping
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured; skipping notification."
+            exit 0
+          fi
+
+          curl --silent --show-error --fail --max-time 15 \
+            --output /dev/null \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=universal-spec-engine Telegram alerts are connected!" \
+            --data-urlencode "disable_web_page_preview=true" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"
