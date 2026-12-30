@@ -11,23 +11,40 @@ import {
   MAX_BLUEPRINT_PRINCIPLES,
   MAX_BLUEPRINT_REQUIREMENTS,
   MAX_SCENARIOS_PER_REQUIREMENT,
+  MotionChoreographyEntrySchema,
   OpenSpecDeltaSchema,
   SHA256_HEX_REGEX,
   UniversalCategorySchema,
+  VisualAssetPlanEntrySchema,
   type BlueprintContract,
   type BlueprintDecision,
   type BlueprintMode,
   type BlueprintStackEntry,
+  type CraftTier,
   type DecodeDomain,
   type EarsPattern,
   type EarsRequirement,
   type EarsScenario,
+  type MotionChoreographyEntry,
   type ProjectState,
   type ProjectTrack,
-  type UniversalCategory
+  type UniversalCategory,
+  type VisualArchetype,
+  type VisualAssetPlanEntry
 } from "./contracts.js";
 import type { VerifiedStackManifest } from "./manifest.js";
 import { sanitizeExternalText, stripFilesystemPaths } from "./sanitize.js";
+import {
+  ARCHETYPE_PROFILES,
+  MANDATORY_OWASP_SECURITY_ITEMS,
+  classifyCraftTier,
+  findBannedWebCliche,
+  getDefaultMotionChoreography,
+  getDefaultVisualAssetPlan,
+  isWebUiProject,
+  resolveVisualArchetype
+} from "./web-craft.js";
+import { resolveQuickTastePreferences } from "./quick-taste.js";
 
 export type BlueprintErrorCode =
   | "INVALID_EARS_SYNTAX"
@@ -120,6 +137,8 @@ export interface CompileBlueprintInput {
   readonly outOfScope?: readonly string[] | undefined;
   readonly architectureDecisions?: readonly ArchitectureDecisionInput[] | undefined;
   readonly extraPrinciples?: readonly string[] | undefined;
+  readonly motionChoreography?: readonly MotionChoreographyEntry[] | undefined;
+  readonly visualAssetPlan?: readonly VisualAssetPlanEntry[] | undefined;
   readonly now?: Date | undefined;
 }
 
@@ -1029,6 +1048,7 @@ function buildConstitutionPrinciples(
   track: ProjectTrack,
   categories: readonly UniversalCategory[],
   stackLock: readonly BlueprintStackEntry[],
+  isWebUi: boolean,
   extraPrinciples?: readonly string[]
 ): string[] {
   const shortManifestHash = (project.research?.manifestHash ?? "").slice(0, 12);
@@ -1051,6 +1071,14 @@ function buildConstitutionPrinciples(
     for (const rule of categoryRules) {
       if (principles.length < MAX_BLUEPRINT_PRINCIPLES) {
         principles.push(`${CATEGORY_LABELS[category]}: ${rule}`);
+      }
+    }
+  }
+
+  if (isWebUi) {
+    for (const owaspItem of MANDATORY_OWASP_SECURITY_ITEMS) {
+      if (principles.length < MAX_BLUEPRINT_PRINCIPLES) {
+        principles.push(`OWASP ${owaspItem.category}: ${owaspItem.control}`);
       }
     }
   }
@@ -1254,9 +1282,103 @@ function normalizeAndValidateRequirements(
   return compiled;
 }
 
+const ALLOWED_VISUAL_ASSET_EXT_RE = /\.(?:svg|json|webp|png|avif|woff2)$/i;
+
+function normalizeMotionChoreography(
+  raw: readonly MotionChoreographyEntry[] | undefined,
+  archetype: VisualArchetype
+): MotionChoreographyEntry[] {
+  if (raw === undefined) {
+    return getDefaultMotionChoreography(archetype);
+  }
+  const parsed = z.array(MotionChoreographyEntrySchema).min(1).max(20).safeParse(raw);
+  if (!parsed.success) {
+    throw new BlueprintError(
+      "BLUEPRINT_INPUT_ERROR",
+      `Invalid motionChoreography table: ${parsed.error.issues.map((i) => i.message).join("; ")}`
+    );
+  }
+
+  return parsed.data.map((entry, idx) => {
+    const section = sanitizeMarkdownText(entry.section, 120);
+    const interactiveState = sanitizeMarkdownText(entry.interactiveState, 240);
+    if (section.length === 0 || interactiveState.length === 0) {
+      throw new BlueprintError(
+        "BLUEPRINT_INPUT_ERROR",
+        `Motion choreography row ${idx + 1} must have non-empty section and interactiveState.`
+      );
+    }
+    const banned = findBannedWebCliche(`${section} ${interactiveState}`);
+    if (banned !== undefined) {
+      throw new BlueprintError(
+        "BLUEPRINT_INPUT_ERROR",
+        `Motion choreography row ${idx + 1} violates anti-slop policy: banned "${banned}".`
+      );
+    }
+    return {
+      section,
+      trigger: entry.trigger,
+      mechanism: entry.mechanism,
+      interactiveState
+    };
+  });
+}
+
+function normalizeVisualAssetPlan(
+  raw: readonly VisualAssetPlanEntry[] | undefined,
+  archetype: VisualArchetype
+): VisualAssetPlanEntry[] {
+  if (raw === undefined) {
+    return getDefaultVisualAssetPlan(archetype);
+  }
+  const parsed = z.array(VisualAssetPlanEntrySchema).min(1).max(20).safeParse(raw);
+  if (!parsed.success) {
+    throw new BlueprintError(
+      "BLUEPRINT_INPUT_ERROR",
+      `Invalid visualAssetPlan: ${parsed.error.issues.map((i) => i.message).join("; ")}`
+    );
+  }
+
+  return parsed.data.map((entry, idx) => {
+    const normalizedPath = sanitizeMarkdownText(entry.path.replaceAll("\\", "/"), 200);
+    const purpose = sanitizeMarkdownText(entry.purpose, 240);
+    if (
+      !normalizedPath.startsWith("public/") ||
+      normalizedPath.includes("..") ||
+      !ALLOWED_VISUAL_ASSET_EXT_RE.test(normalizedPath)
+    ) {
+      throw new BlueprintError(
+        "BLUEPRINT_INPUT_ERROR",
+        `Visual asset row ${idx + 1} path "${normalizedPath}" must reside under public/ with a valid asset extension (.svg, .json, .webp, .png, .avif, .woff2).`
+      );
+    }
+    if (purpose.length === 0) {
+      throw new BlueprintError(
+        "BLUEPRINT_INPUT_ERROR",
+        `Visual asset row ${idx + 1} must have a non-empty purpose.`
+      );
+    }
+    const banned = findBannedWebCliche(`${normalizedPath} ${purpose}`);
+    if (banned !== undefined) {
+      throw new BlueprintError(
+        "BLUEPRINT_INPUT_ERROR",
+        `Visual asset row ${idx + 1} violates anti-slop policy: banned "${banned}".`
+      );
+    }
+    return {
+      path: normalizedPath,
+      kind: entry.kind,
+      purpose
+    };
+  });
+}
+
 function synthesizeBaselineRequirements(
   project: ProjectState,
-  stackLock: readonly BlueprintStackEntry[]
+  stackLock: readonly BlueprintStackEntry[],
+  isWebUi: boolean,
+  archetype?: VisualArchetype,
+  craftTier?: CraftTier
 ): EarsRequirement[] {
   const cleanGoal = sanitizeMarkdownText(project.decode.goal, 100);
   const cleanPlatforms =
@@ -1327,8 +1449,72 @@ function synthesizeBaselineRequirements(
     }
   ];
 
+  if (isWebUi && archetype !== undefined && craftTier === "high-craft") {
+    const profile = ARCHETYPE_PROFILES[archetype];
+    reqs.push(
+      {
+        id: "REQ-004",
+        title: sanitizeMarkdownText(`${profile.label} Motion & public/ Visual Craft`, 120),
+        pattern: "ubiquitous",
+        delta: "ADDED",
+        statement: `The ${systemLabel} SHALL implement the ${profile.label} (${profile.summary}) choreography with bespoke public/ SVG, Lottie, or WebP scroll assets and honor prefers-reduced-motion without 2D floating-dot particle loops or single-scroll stubs.`,
+        verificationOracle:
+          "Blueprint SPEC.md motion choreography table, public/ visual asset plan, and UI component tests verify bespoke assets and reduced-motion fallbacks.",
+        priority: "must",
+        category: "visual-craft",
+        scenarios: [
+          {
+            name: "Archetype Motion & Asset Rendering",
+            given: `Configured ${profile.label} archetype and public/ asset manifest`,
+            when: "Visitors scroll through hero stage and interactive sections",
+            then: "Motion choreography triggers deterministically with bespoke visual assets and zero horizontal overflow"
+          }
+        ]
+      },
+      {
+        id: "REQ-005",
+        title: "OWASP Web Security Headers, Input & Bundle Hygiene",
+        pattern: "ubiquitous",
+        delta: "ADDED",
+        statement: `The ${systemLabel} SHALL enforce Content-Security-Policy, X-Content-Type-Options, and Referrer-Policy headers, strict server-side schema validation with rate-limiting and honeypot guards on public endpoints, rel="noopener noreferrer" on external links, zero unsanitized dangerouslySetInnerHTML, and zero NEXT_PUBLIC_* secrets.`,
+        verificationOracle:
+          "Security integration tests verify response headers, invalid form rejection, rate-limit/honeypot enforcement, link rel attributes, and client bundle secret scan passes.",
+        priority: "must",
+        category: "owasp-security",
+        scenarios: [
+          {
+            name: "Security Headers & Public Form Hardening",
+            given: "A deployed web UI and public form or API endpoint",
+            when: "Responses are served or malformed/automated payloads arrive",
+            then: "Security headers are present, invalid or honeypot-tripped requests are rejected, and zero secrets appear in client bundles"
+          }
+        ]
+      }
+    );
+  } else if (isWebUi && craftTier === "functional") {
+    reqs.push({
+      id: "REQ-004",
+      title: "OWASP Web Security Headers, Input & Bundle Hygiene",
+      pattern: "ubiquitous",
+      delta: "ADDED",
+      statement: `The ${systemLabel} SHALL enforce Content-Security-Policy, X-Content-Type-Options, and Referrer-Policy headers, strict server-side schema validation with rate-limiting and honeypot guards on public endpoints, rel="noopener noreferrer" on external links, zero unsanitized dangerouslySetInnerHTML, and zero NEXT_PUBLIC_* secrets.`,
+      verificationOracle:
+        "Security integration tests verify response headers, invalid form rejection, rate-limit/honeypot enforcement, link rel attributes, and client bundle secret scan passes.",
+      priority: "must",
+      category: "owasp-security",
+      scenarios: [
+        {
+          name: "Security Headers & Public Form Hardening",
+          given: "A deployed functional web UI and API endpoint",
+          when: "Responses are served or malformed payloads arrive",
+          then: "Security headers are present, invalid requests are rejected, and zero secrets appear in client bundles"
+        }
+      ]
+    });
+  }
+
   const lockedReqs = project.interrogate?.lockedRequirements ?? [];
-  let seq = 4;
+  let seq = reqs.length + 1;
   for (const rawLocked of lockedReqs) {
     if (reqs.length >= 10) {
       break;
@@ -1387,9 +1573,9 @@ function buildOutOfScopeList(
   const derived: string[] = [];
   for (const locked of project.interrogate?.lockedRequirements ?? []) {
     if (locked.includes("primary-scope-non-goals")) {
-      const cleaned = sanitizeMarkdownText(locked, 240);
+      const cleaned = sanitizeMarkdownText(locked, 200);
       if (cleaned.length > 0) {
-        derived.push(`Scoped per interrogation boundary: ${cleaned}`);
+        derived.push(sanitizeMarkdownText(`Scoped per interrogation boundary: ${cleaned}`, 240));
       }
     }
   }
@@ -1485,6 +1671,8 @@ function renderConstitutionMarkdown(params: {
   readonly manifestHash: string;
   readonly blueprintHash: string;
   readonly principles: readonly string[];
+  readonly craftTier?: CraftTier | undefined;
+  readonly visualArchetype?: VisualArchetype | undefined;
 }): string {
   const lines: string[] = [
     "# Project Constitution",
@@ -1495,19 +1683,40 @@ function renderConstitutionMarkdown(params: {
     `| Spec Engine Version | \`${ENGINE_VERSION}\` |`,
     `| Track | \`${params.track}\` |`,
     `| Domain | \`${params.domain}\` |`,
-    `| Categories | \`${params.categories.join(", ")}\` |`,
+    `| Categories | \`${params.categories.join(", ")}\` |`
+  ];
+  if (params.craftTier !== undefined) {
+    lines.push(`| Craft Tier | \`${params.craftTier}\` |`);
+  }
+  if (params.visualArchetype !== undefined && params.craftTier === "high-craft") {
+    lines.push(`| Visual Archetype | \`${params.visualArchetype}\` |`);
+  }
+  lines.push(
     `| Manifest Hash | \`${params.manifestHash}\` |`,
     `| Blueprint Hash | \`${params.blueprintHash}\` |`,
     "",
     "## Non-Negotiable Engineering Principles",
     ""
-  ];
+  );
 
   for (let i = 0; i < params.principles.length; i += 1) {
     const principle = params.principles[i];
     if (principle !== undefined) {
       lines.push(`${i + 1}. ${sanitizeMarkdownText(principle, 400)}`);
     }
+  }
+
+  lines.push(
+    "",
+    "## Mandatory OWASP & Web Security Constitution",
+    "",
+    "| OWASP Control Category | Mandatory Enforcement Standard |",
+    "| --- | --- |"
+  );
+  for (const item of MANDATORY_OWASP_SECURITY_ITEMS) {
+    lines.push(
+      `| ${escapeMarkdownTableCell(item.category, 80)} | ${escapeMarkdownTableCell(item.control, 300)} |`
+    );
   }
 
   lines.push("");
@@ -1564,6 +1773,17 @@ function renderSpecMarkdown(params: {
   readonly requirements: readonly EarsRequirement[];
   readonly architectureDecisions: readonly BlueprintDecision[];
   readonly resolvedAssumptions: readonly string[];
+  readonly visualArchetype?: VisualArchetype | undefined;
+  readonly motionChoreography?: readonly MotionChoreographyEntry[] | undefined;
+  readonly visualAssetPlan?: readonly VisualAssetPlanEntry[] | undefined;
+  readonly lockedTaste?:
+    | {
+        readonly appTypeAndGoal: string;
+        readonly visualTheme: string;
+        readonly stackOrReferenceStyle: string;
+        readonly suggestedVisualArchetype: VisualArchetype;
+      }
+    | undefined;
 }): string {
   const lines: string[] = [
     `# Specification: ${escapeMarkdownTableCell(params.goal, 160)}`,
@@ -1597,6 +1817,59 @@ function renderSpecMarkdown(params: {
     lines.push(
       `| ${escapeMarkdownTableCell(entry.name, 256)} | ${escapeMarkdownTableCell(entry.ecosystem, 64)} | ${escapeMarkdownTableCell(entry.resolvedVersion, 128)} | ${escapeMarkdownTableCell(entry.license, 128)} | \`${entry.status}\` |`
     );
+  }
+
+  if (params.lockedTaste !== undefined) {
+    lines.push(
+      "",
+      "## Locked Taste Profile",
+      "",
+      `- **Website/App Type & Goal:** ${sanitizeMarkdownText(params.lockedTaste.appTypeAndGoal, 200)}`,
+      `- **Visual Theme:** ${sanitizeMarkdownText(params.lockedTaste.visualTheme, 80)}`,
+      `- **Preferred Stack / Reference Style:** ${sanitizeMarkdownText(params.lockedTaste.stackOrReferenceStyle, 200)}`,
+      `- **Mapped Archetype:** \`${params.lockedTaste.suggestedVisualArchetype}\``
+    );
+  }
+
+  if (
+    params.visualArchetype !== undefined &&
+    params.motionChoreography !== undefined &&
+    params.visualAssetPlan !== undefined
+  ) {
+    const profile = ARCHETYPE_PROFILES[params.visualArchetype];
+    lines.push(
+      "",
+      "## Visual Archetype & Craft Contract",
+      "",
+      `- **Selected Archetype:** ${profile.label} (\`${profile.id}\`) — ${profile.summary}`,
+      `- **Visual System:** ${profile.visualSystem}`,
+      "- **Anti-Slop Guardrail:** Cliché 2D floating-dot particle loops and shallow single-scroll layouts are strictly banned.",
+      "",
+      "## Motion Choreography Table",
+      "",
+      "| Section | Trigger | Mechanism | Interactive State |",
+      "| --- | --- | --- | --- |"
+    );
+
+    for (const row of params.motionChoreography) {
+      lines.push(
+        `| ${escapeMarkdownTableCell(row.section, 120)} | \`${row.trigger}\` | \`${row.mechanism}\` | ${escapeMarkdownTableCell(row.interactiveState, 240)} |`
+      );
+    }
+
+    lines.push(
+      "",
+      "## `public/` Visual Asset Plan",
+      "",
+      "| Asset Path | Kind | Purpose |",
+      "| --- | --- | --- |"
+    );
+
+    for (const asset of params.visualAssetPlan) {
+      lines.push(
+        `| \`${escapeMarkdownTableCell(asset.path, 200).replaceAll("`", "'")}\` | \`${asset.kind}\` | ${escapeMarkdownTableCell(asset.purpose, 240)} |`
+      );
+    }
   }
 
   lines.push("", "## Out of Scope", "");
@@ -1675,6 +1948,30 @@ export function compileBlueprint(input: CompileBlueprintInput): BlueprintContrac
 
   const track: ProjectTrack = project.decode.track ?? "standard";
   const categories = inferUniversalCategories(project, workspaceSummary);
+  const isWebUi = isWebUiProject(project, {
+    categories,
+    stackCandidates: workspaceSummary?.stackCandidates,
+    hostEnvironment: workspaceSummary?.hostEnvironment
+  });
+  const craftTier = isWebUi ? classifyCraftTier(project) : undefined;
+  const visualArchetype = isWebUi && craftTier === "high-craft" ? resolveVisualArchetype(project) : undefined;
+  const motionChoreography =
+    isWebUi && craftTier === "high-craft" && visualArchetype !== undefined
+      ? normalizeMotionChoreography(input.motionChoreography, visualArchetype)
+      : input.motionChoreography !== undefined && visualArchetype !== undefined
+        ? normalizeMotionChoreography(input.motionChoreography, visualArchetype)
+        : undefined;
+  const visualAssetPlan =
+    isWebUi && craftTier === "high-craft" && visualArchetype !== undefined
+      ? normalizeVisualAssetPlan(input.visualAssetPlan, visualArchetype)
+      : input.visualAssetPlan !== undefined && visualArchetype !== undefined
+        ? normalizeVisualAssetPlan(input.visualAssetPlan, visualArchetype)
+        : undefined;
+  const owaspSecurityChecklist =
+    isWebUi && craftTier !== "minimal"
+      ? MANDATORY_OWASP_SECURITY_ITEMS.map((item) => `${item.category}: ${item.control}`)
+      : undefined;
+
   const stackLock = buildStackLock(project, input.manifest);
   const outOfScope = buildOutOfScopeList(project, input.outOfScope);
   const constitutionPrinciples = buildConstitutionPrinciples(
@@ -1682,13 +1979,14 @@ export function compileBlueprint(input: CompileBlueprintInput): BlueprintContrac
     track,
     categories,
     stackLock,
+    isWebUi && craftTier !== "minimal",
     input.extraPrinciples
   );
 
   const requirements =
     input.requirements !== undefined
       ? normalizeAndValidateRequirements(input.requirements, mode)
-      : synthesizeBaselineRequirements(project, stackLock);
+      : synthesizeBaselineRequirements(project, stackLock, isWebUi, visualArchetype, craftTier);
 
   const deltaCounts = {
     added: requirements.filter((r) => r.delta === "ADDED").length,
@@ -1722,7 +2020,12 @@ export function compileBlueprint(input: CompileBlueprintInput): BlueprintContrac
     requirements,
     deltaCounts,
     architectureDecisions,
-    resolvedAssumptions
+    resolvedAssumptions,
+    ...(visualArchetype !== undefined ? { visualArchetype } : {}),
+    ...(craftTier !== undefined ? { craftTier } : {}),
+    ...(motionChoreography !== undefined ? { motionChoreography } : {}),
+    ...(visualAssetPlan !== undefined ? { visualAssetPlan } : {}),
+    ...(owaspSecurityChecklist !== undefined ? { owaspSecurityChecklist } : {})
   };
 
   const canonicalBlueprintPayload = {
@@ -1739,8 +2042,16 @@ export function compileBlueprint(input: CompileBlueprintInput): BlueprintContrac
     categories,
     manifestHash,
     blueprintHash,
-    principles: constitutionPrinciples
+    principles: constitutionPrinciples,
+    craftTier,
+    visualArchetype
   });
+
+  const lockedTaste =
+    project.interrogate?.lockedTaste ??
+    (project.decode.tastePreferences !== undefined
+      ? resolveQuickTastePreferences(project.decode.tastePreferences, project.decode)
+      : undefined);
 
   const specMarkdown = renderSpecMarkdown({
     goal: cleanGoal,
@@ -1756,7 +2067,11 @@ export function compileBlueprint(input: CompileBlueprintInput): BlueprintContrac
     outOfScope,
     requirements,
     architectureDecisions,
-    resolvedAssumptions
+    resolvedAssumptions,
+    visualArchetype,
+    motionChoreography,
+    visualAssetPlan,
+    lockedTaste
   });
 
   const compiledAt = (input.now ?? new Date()).toISOString();

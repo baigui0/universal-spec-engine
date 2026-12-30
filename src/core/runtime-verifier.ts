@@ -7,6 +7,7 @@ import { discoverExistingBrowser, type BrowserDiscoveryResult, type DiscoverBrow
 import { sha256CanonicalJson } from "./canonical-json.js";
 import {
   assertLoopbackUrl,
+  auditSecurityHeaders,
   buildSafeChildEnv,
   CdpProbeError,
   killProcessTree,
@@ -14,6 +15,7 @@ import {
   SAFE_CHILD_ENV_KEYS,
   type CdpProbeOptions,
   type CdpRouteProbeResult,
+  type CdpSecurityHeadersSnapshot,
   type CdpUiProbeResult
 } from "./cdp-ui-probe.js";
 import {
@@ -24,17 +26,22 @@ import {
   type AllowlistedCheckTask,
   type AllowlistedTaskName,
   type BrowserStatus,
+  type CraftTier,
   type EcosystemKind,
   type ManualChecklistItem,
   type ResolvedRuntimeMode,
   type RouteTelemetry,
   type RuntimeMode,
   type RuntimeVerdict,
+  type SecurityHeadersAudit,
   type StartScriptName,
   type TaskRunRecord,
-  type VerifyRuntimeExecutionReport
+  type VerifyRuntimeExecutionReport,
+  type VisualCraftRouteTelemetry,
+  type VisualCraftTelemetry
 } from "./contracts.js";
 import { sanitizeExternalList, sanitizeExternalText, stripFilesystemPaths } from "./sanitize.js";
+import { parseConstitutionPolicy } from "./web-craft.js";
 import { inspectWorkspace, isWithinRoot, readBoundedTextFile, validateWorkspaceRootInput, type WorkspaceCategory } from "./workspace.js";
 
 export {
@@ -111,6 +118,8 @@ type ExactOptionalInput<T> = {
 
 export type VerifyRuntimeInput = ExactOptionalInput<z.input<typeof VerifyRuntimeExecutionInputSchema>> & {
   readonly onProgress?: ((event: RuntimeProgressEvent) => void) | undefined;
+  readonly projectCraftTier?: CraftTier | undefined;
+  readonly projectConstitutionMarkdown?: string | undefined;
 };
 
 export type RuntimeVerificationResult = VerifyRuntimeExecutionReport;
@@ -353,41 +362,58 @@ function extractLoopbackUrlFromOutput(chunk: string): string | null {
   return null;
 }
 
-async function fetchLoopbackRoute(baseUrl: string, route: string, fetchFn: LoopbackFetchFn, timeoutMs: number) {
+async function fetchLoopbackRoute(baseUrl: string, route: string, fetchFn: LoopbackFetchFn, timeoutMs: number): Promise<{
+  readonly url: string;
+  readonly finalUrl: string;
+  readonly httpStatus: number | null;
+  readonly externalRedirectUrl: string | null;
+  readonly securityHeaders: CdpSecurityHeadersSnapshot | null;
+  readonly error: string | null;
+  readonly durationMs: number;
+}> {
   const startedAt = Date.now();
   const baseParsed = assertLoopbackUrl(baseUrl);
   if (route.includes("\0") || route.startsWith("//") || route.startsWith("/\\") || route.includes("\\")) {
-    return { url: baseParsed.origin, finalUrl: baseParsed.origin, httpStatus: null, externalRedirectUrl: null, error: `Blocked unsafe route "${sanitizeExternalText(route, 80)}".`, durationMs: Date.now() - startedAt };
+    return { url: baseParsed.origin, finalUrl: baseParsed.origin, httpStatus: null, externalRedirectUrl: null, securityHeaders: null, error: `Blocked unsafe route "${sanitizeExternalText(route, 80)}".`, durationMs: Date.now() - startedAt };
   }
   const startUrlObj = new URL(route.startsWith("/") ? route : `/${route}`, baseParsed);
   if (startUrlObj.origin !== baseParsed.origin) {
-    return { url: baseParsed.origin, finalUrl: baseParsed.origin, httpStatus: null, externalRedirectUrl: null, error: `Blocked cross-origin route "${sanitizeExternalText(route, 80)}".`, durationMs: Date.now() - startedAt };
+    return { url: baseParsed.origin, finalUrl: baseParsed.origin, httpStatus: null, externalRedirectUrl: null, securityHeaders: null, error: `Blocked cross-origin route "${sanitizeExternalText(route, 80)}".`, durationMs: Date.now() - startedAt };
   }
   const startUrl = startUrlObj.toString();
   let currentUrl = startUrl;
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
     try { assertLoopbackUrl(currentUrl); } catch (err: unknown) {
-      return { url: startUrl, finalUrl: currentUrl, httpStatus: null, externalRedirectUrl: currentUrl, error: err instanceof Error ? err.message : "Blocked non-loopback URL.", durationMs: Date.now() - startedAt };
+      return { url: startUrl, finalUrl: currentUrl, httpStatus: null, externalRedirectUrl: currentUrl, securityHeaders: null, error: err instanceof Error ? err.message : "Blocked non-loopback URL.", durationMs: Date.now() - startedAt };
     }
     try {
       const res = await fetchFn(currentUrl, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get("location");
-        if (loc === null || loc.trim() === "") return { url: startUrl, finalUrl: currentUrl, httpStatus: res.status, externalRedirectUrl: null, error: null, durationMs: Date.now() - startedAt };
+        if (loc === null || loc.trim() === "") return { url: startUrl, finalUrl: currentUrl, httpStatus: res.status, externalRedirectUrl: null, securityHeaders: null, error: null, durationMs: Date.now() - startedAt };
         const nextUrl = new URL(loc, currentUrl).toString();
         try { assertLoopbackUrl(nextUrl); } catch (err: unknown) {
           void err;
-          return { url: startUrl, finalUrl: currentUrl, httpStatus: res.status, externalRedirectUrl: sanitizeExternalText(nextUrl, 200), error: `Blocked external redirect to ${sanitizeExternalText(nextUrl, 160)}.`, durationMs: Date.now() - startedAt };
+          return { url: startUrl, finalUrl: currentUrl, httpStatus: res.status, externalRedirectUrl: sanitizeExternalText(nextUrl, 200), securityHeaders: null, error: `Blocked external redirect to ${sanitizeExternalText(nextUrl, 160)}.`, durationMs: Date.now() - startedAt };
         }
         currentUrl = nextUrl;
         continue;
       }
-      return { url: startUrl, finalUrl: currentUrl, httpStatus: res.status, externalRedirectUrl: null, error: null, durationMs: Date.now() - startedAt };
+      const securityHeaders = auditSecurityHeaders(
+        {
+          "x-content-type-options": res.headers.get("x-content-type-options"),
+          "referrer-policy": res.headers.get("referrer-policy"),
+          "content-security-policy": res.headers.get("content-security-policy"),
+          "x-frame-options": res.headers.get("x-frame-options")
+        },
+        "http"
+      );
+      return { url: startUrl, finalUrl: currentUrl, httpStatus: res.status, externalRedirectUrl: null, securityHeaders, error: null, durationMs: Date.now() - startedAt };
     } catch (err: unknown) {
-      return { url: startUrl, finalUrl: currentUrl, httpStatus: null, externalRedirectUrl: null, error: sanitizeExternalText(stripFilesystemPaths(String(err)), 200), durationMs: Date.now() - startedAt };
+      return { url: startUrl, finalUrl: currentUrl, httpStatus: null, externalRedirectUrl: null, securityHeaders: null, error: sanitizeExternalText(stripFilesystemPaths(String(err)), 200), durationMs: Date.now() - startedAt };
     }
   }
-  return { url: startUrl, finalUrl: currentUrl, httpStatus: null, externalRedirectUrl: null, error: `Exceeded maximum loopback redirect hops (${MAX_REDIRECT_HOPS}).`, durationMs: Date.now() - startedAt };
+  return { url: startUrl, finalUrl: currentUrl, httpStatus: null, externalRedirectUrl: null, securityHeaders: null, error: `Exceeded maximum loopback redirect hops (${MAX_REDIRECT_HOPS}).`, durationMs: Date.now() - startedAt };
 }
 
 function collectTasksToRun(profile: WorkspaceProfile, skipBuild: boolean, skipTests: boolean): AllowlistedCheckTask[] {
@@ -408,7 +434,7 @@ function collectTasksToRun(profile: WorkspaceProfile, skipBuild: boolean, skipTe
  */
 export async function verifyRuntimeExecution(input: VerifyRuntimeInput, deps: RuntimeVerifierDeps = {}): Promise<RuntimeVerificationResult> {
   emitProgressSafe(input.onProgress, { stage: "validate", message: "Validating runtime verification input and workspace containment." });
-  const { onProgress, ...serializableInput } = input;
+  const { onProgress, projectCraftTier, projectConstitutionMarkdown, ...serializableInput } = input;
   const parsed = VerifyRuntimeExecutionInputSchema.safeParse(serializableInput);
   if (!parsed.success) throw new RuntimeVerifierError("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid runtime verification input.");
   const opts = parsed.data;
@@ -423,6 +449,48 @@ export async function verifyRuntimeExecution(input: VerifyRuntimeInput, deps: Ru
   const profile = detectWorkspaceProfile(opts.workspacePath);
   emitProgressSafe(onProgress, { stage: "detect", message: `Detected ecosystem "${profile.ecosystem}".` });
   const resolvedMode = resolveExecutionMode(opts.mode, profile, serverUrlUsed !== null);
+
+  let diskConstitution: string | null = null;
+  for (const cand of ["CONSTITUTION.md", "constitution.md"]) {
+    const resolvedConst = resolveContainedFile(profile.canonicalRoot, cand, false);
+    if (resolvedConst !== null) {
+      diskConstitution = readBoundedTextFile(resolvedConst);
+      if (diskConstitution !== null) {
+        break;
+      }
+    }
+  }
+
+  const resolvedPolicy =
+    diskConstitution !== null
+      ? parseConstitutionPolicy(diskConstitution)
+      : projectConstitutionMarkdown !== undefined
+        ? parseConstitutionPolicy(projectConstitutionMarkdown)
+        : projectCraftTier !== undefined
+          ? {
+              isWebUi: resolvedMode === "web-ui",
+              craftTier: projectCraftTier,
+              craftAudit: projectCraftTier === "high-craft",
+              securityHeadersAudit: projectCraftTier !== "minimal"
+            }
+          : {
+              isWebUi: false,
+              craftTier: "minimal" as CraftTier,
+              craftAudit: false,
+              securityHeadersAudit: false
+            };
+
+  const craftAuditEnabled =
+    resolvedMode === "web-ui" && (opts.craftAudit !== undefined ? opts.craftAudit : resolvedPolicy.craftAudit);
+  const effectiveCraftTier: CraftTier =
+    opts.craftAudit === true
+      ? "high-craft"
+      : opts.craftAudit === false && resolvedPolicy.craftTier === "high-craft"
+        ? "functional"
+        : resolvedPolicy.craftTier;
+  const securityHeadersEnforced =
+    (resolvedMode === "web-ui" || resolvedMode === "api") &&
+    (opts.craftAudit === true || resolvedPolicy.securityHeadersAudit);
 
   const runCommand = deps.runCommand ?? defaultRunCommand;
   const spawnServer = deps.spawnServer ?? defaultSpawnServer;
@@ -463,6 +531,8 @@ export async function verifyRuntimeExecution(input: VerifyRuntimeInput, deps: Ru
   let browserStatus: BrowserStatus = "skipped";
   let browserUsed: RuntimeVerificationResult["browserUsed"] = null;
   const routeTelemetry: RouteTelemetry[] = [];
+  let visualCraftTelemetry: VisualCraftTelemetry | null = null;
+  let securityHeadersAudit: SecurityHeadersAudit | null = null;
   const manualChecklist: ManualChecklistItem[] = resolvedMode === "compile-only" ? buildManualChecklist(profile.categories, profile.ecosystem) : [];
 
   if (blockingFailures.length === 0 && (resolvedMode === "web-ui" || resolvedMode === "api")) {
@@ -548,7 +618,15 @@ export async function verifyRuntimeExecution(input: VerifyRuntimeInput, deps: Ru
               browserStatus = "found";
               browserUsed = { executablePath: discovery.executablePath, source: discovery.source, browserName: discovery.browserName };
               try {
-                const cdpRes = await probeUi({ url: serverUrlUsed, routes: safeCdpRoutes, interactiveSmoke: opts.interactiveSmoke, env: baseEnv, discoverBrowser: () => discovery });
+                const cdpRes = await probeUi({
+                  url: serverUrlUsed,
+                  routes: safeCdpRoutes,
+                  interactiveSmoke: opts.interactiveSmoke,
+                  ...(craftAuditEnabled ? { craftAudit: true } : {}),
+                  ...(securityHeadersEnforced ? { securityHeaderAudit: true } : {}),
+                  env: baseEnv,
+                  discoverBrowser: () => discovery
+                });
                 browserUsed = cdpRes.browser;
                 cdpByRoute = new Map(cdpRes.routes.map((r) => [r.route, r]));
                 for (const r of cdpRes.routes) {
@@ -570,6 +648,9 @@ export async function verifyRuntimeExecution(input: VerifyRuntimeInput, deps: Ru
           }
         }
 
+        const secHeaderRoutes: SecurityHeadersAudit["routes"][number][] = [];
+        const craftRoutes: VisualCraftRouteTelemetry[] = [];
+
         for (const route of opts.routes) {
           const h = httpResults.get(route);
           const c = cdpByRoute.get(route);
@@ -581,6 +662,89 @@ export async function verifyRuntimeExecution(input: VerifyRuntimeInput, deps: Ru
             failedAssetsCount: c?.failedAssets.length ?? 0, serverErrorsCount: c?.serverErrors.length ?? 0,
             clickedControlsCount: c?.interactiveSmoke.clickedCount ?? 0, durationMs: (h?.durationMs ?? 0) + (c?.durationMs ?? 0)
           });
+
+          const cdpSec = c?.securityHeaders;
+          const httpSec = h?.securityHeaders ?? null;
+          const hasCdpHeaders = cdpSec !== undefined && cdpSec.headerSource === "cdp";
+          const mergedHeaderAudit = auditSecurityHeaders(
+            {
+              "x-content-type-options": (hasCdpHeaders ? cdpSec.xContentTypeOptions : null) ?? httpSec?.xContentTypeOptions,
+              "referrer-policy": (hasCdpHeaders ? cdpSec.referrerPolicy : null) ?? httpSec?.referrerPolicy,
+              "content-security-policy": (hasCdpHeaders ? cdpSec.contentSecurityPolicy : null) ?? httpSec?.contentSecurityPolicy,
+              "x-frame-options": (hasCdpHeaders ? cdpSec.xFrameOptions : null) ?? httpSec?.xFrameOptions
+            },
+            hasCdpHeaders ? "cdp" : httpSec !== null ? "http" : "none"
+          );
+          const secPassed = !securityHeadersEnforced || mergedHeaderAudit.missingHeaders.length === 0;
+          secHeaderRoutes.push({
+            route,
+            xContentTypeOptions: mergedHeaderAudit.xContentTypeOptions,
+            referrerPolicy: mergedHeaderAudit.referrerPolicy,
+            contentSecurityPolicy: mergedHeaderAudit.contentSecurityPolicy,
+            xFrameOptions: mergedHeaderAudit.xFrameOptions,
+            hasFrameProtection: mergedHeaderAudit.hasFrameProtection,
+            missingHeaders: [...mergedHeaderAudit.missingHeaders],
+            passed: secPassed
+          });
+
+          if (
+            securityHeadersEnforced &&
+            mergedHeaderAudit.missingHeaders.length > 0 &&
+            (c === undefined || !c.findings.some((f) => f.code === "SECURITY_HEADER_MISSING"))
+          ) {
+            const msg = `Document response missing required OWASP security header(s): ${mergedHeaderAudit.missingHeaders.join(", ")}.`;
+            blockingFailures.push(`[${route}] SECURITY_HEADER_MISSING: ${msg}`);
+            fixDirectives.push(`Resolve SECURITY_HEADER_MISSING on "${route}": ${msg}`);
+          }
+
+          if (c?.craftTelemetry !== undefined) {
+            craftRoutes.push({
+              route,
+              fontsStatus: c.craftTelemetry.fontsStatus,
+              fontsLoaded: c.craftTelemetry.fontsLoaded,
+              h1FontSizePx: c.craftTelemetry.h1FontSizePx,
+              bodyFontSizePx: c.craftTelemetry.bodyFontSizePx,
+              headingScaleRatio: c.craftTelemetry.headingScaleRatio,
+              typographyHierarchyPassed: c.craftTelemetry.typographyHierarchyPassed,
+              scrollHeight: c.craftTelemetry.scrollHeight,
+              innerHeight: c.craftTelemetry.innerHeight,
+              sufficientScrollDepth: c.craftTelemetry.sufficientScrollDepth,
+              totalScrollDeltaElements: c.craftTelemetry.totalScrollDeltaElements,
+              hasScrollProgression: c.craftTelemetry.hasScrollProgression,
+              reducedMotionStuckCount: c.craftTelemetry.reducedMotionStuckCount,
+              reducedMotionPassed: c.craftTelemetry.reducedMotionPassed,
+              visibleImgCount: c.craftTelemetry.visibleImgCount,
+              brokenImgCount: c.craftTelemetry.brokenImgCount,
+              mediaPassed: c.craftTelemetry.mediaPassed
+            });
+          }
+        }
+
+        securityHeadersAudit = {
+          enforced: securityHeadersEnforced,
+          passed: !securityHeadersEnforced || secHeaderRoutes.every((r) => r.passed),
+          routes: secHeaderRoutes
+        };
+
+        if (resolvedMode === "web-ui") {
+          const craftPassed = !craftAuditEnabled
+            ? true
+            : craftRoutes.length > 0 &&
+              craftRoutes.every(
+                (r) =>
+                  r.fontsLoaded &&
+                  r.typographyHierarchyPassed &&
+                  r.sufficientScrollDepth &&
+                  r.hasScrollProgression &&
+                  r.reducedMotionPassed &&
+                  r.mediaPassed
+              );
+          visualCraftTelemetry = {
+            enabled: craftAuditEnabled,
+            craftTier: effectiveCraftTier,
+            passed: craftPassed,
+            routes: craftRoutes
+          };
         }
       }
     } finally {
@@ -633,6 +797,16 @@ export async function verifyRuntimeExecution(input: VerifyRuntimeInput, deps: Ru
       hydrated: r.hydrated, blankDom: r.blankDom, horizontalOverflow: r.horizontalOverflow,
       frameworkErrorOverlay: r.frameworkErrorOverlay, failedAssetsCount: r.failedAssetsCount, serverErrorsCount: r.serverErrorsCount
     })),
+    visualCraftTelemetry: visualCraftTelemetry === null ? null : {
+      enabled: visualCraftTelemetry.enabled,
+      craftTier: visualCraftTelemetry.craftTier,
+      passed: visualCraftTelemetry.passed
+    },
+    securityHeadersAudit: securityHeadersAudit === null ? null : {
+      enforced: securityHeadersAudit.enforced,
+      passed: securityHeadersAudit.passed,
+      routes: securityHeadersAudit.routes.map((r) => ({ route: r.route, missingHeaders: r.missingHeaders, passed: r.passed }))
+    },
     manualChecklist: manualChecklist.map((m) => m.id), blockingFailures: cleanFailures, warnings: cleanWarnings
   });
 
@@ -640,7 +814,7 @@ export async function verifyRuntimeExecution(input: VerifyRuntimeInput, deps: Ru
   return {
     projectHandle: opts.projectHandle ?? null, ecosystem: profile.ecosystem, requestedMode: opts.mode, resolvedMode,
     verdict, readyToDeclareDone, browserStatus, browserUsed, serverUrlUsed,
-    tasks: taskRecords, routes: routeTelemetry, manualChecklist,
+    tasks: taskRecords, routes: routeTelemetry, visualCraftTelemetry, securityHeadersAudit, manualChecklist,
     blockingFailures: cleanFailures, warnings: cleanWarnings, fixDirectives: cleanDirectives, runtimeCheckHash
   };
 }

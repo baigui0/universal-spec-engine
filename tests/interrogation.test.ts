@@ -261,4 +261,89 @@ describe("Layered Interrogation Engine", () => {
       })
     ).toThrowError(InterrogationError);
   });
+
+  it("asks non-dev visual archetype questions for web_app, enforces real content or usePlaceholderCopy, and locks high-craft defaults", async () => {
+    const { hasRealUserContent, hasUiContentOrExplicitPlaceholder } = await import(
+      "../src/core/web-craft.js"
+    );
+    const { buildBestDefaultAnswersForRound } = await import("../src/core/interrogation.js");
+
+    const state = makeProjectState("web_app");
+    const panel = selectRolePanel(state, { detailLevel: "full" });
+    const round1 = generateInterrogationRound(state, panel, 1);
+
+    const combinedPromptText = round1.questions.map((q) => `${q.title} ${q.prompt}`).join(" ");
+    expect(combinedPromptText).not.toMatch(/\b(?:SSR|CSR|BFF|session boundary)\b/i);
+    const archetypeQ = round1.questions.find((q) => q.id === "visual-archetype");
+    expect(archetypeQ?.options).toEqual([
+      "product-stage",
+      "editorial-studio",
+      "interactive-engineering-lab"
+    ]);
+    expect(archetypeQ?.prompt).toContain("product-stage");
+    expect(archetypeQ?.prompt).toContain("editorial-studio");
+    expect(archetypeQ?.prompt).toContain("interactive-engineering-lab");
+
+    // Asking for "best defaults" locks High-Craft & Top-Grade Security Defaults automatically,
+    // yet STILL blocks readyForBlueprint until real content or usePlaceholderCopy: true is provided.
+    const quickState: ProjectState = {
+      ...state,
+      decode: { ...state.decode, track: "quick" }
+    };
+    const defaultAnswers = buildBestDefaultAnswersForRound(quickState, round1);
+    const mergedWithoutContent = validateAndMergeInterrogationAnswers(
+      undefined,
+      round1,
+      defaultAnswers,
+      "quick",
+      { useBestDefaults: true, isWebUi: true }
+    );
+    expect(mergedWithoutContent.updatedContract.highCraftSecurityDefaultsLocked).toBe(true);
+    expect(mergedWithoutContent.updatedContract.visualArchetype).toBe("product-stage");
+    expect(mergedWithoutContent.readyForBlueprint).toBe(false);
+    expect(
+      hasUiContentOrExplicitPlaceholder({
+        ...quickState,
+        interrogate: mergedWithoutContent.updatedContract
+      })
+    ).toBe(false);
+
+    // Explicit usePlaceholderCopy: true unlocks BLUEPRINT
+    const mergedPlaceholder = validateAndMergeInterrogationAnswers(
+      undefined,
+      round1,
+      defaultAnswers,
+      "quick",
+      { useBestDefaults: true, usePlaceholderCopy: true, isWebUi: true }
+    );
+    expect(mergedPlaceholder.updatedContract.usePlaceholderCopy).toBe(true);
+    expect(mergedPlaceholder.readyForBlueprint).toBe(true);
+    expect(
+      hasUiContentOrExplicitPlaceholder({
+        ...quickState,
+        interrogate: mergedPlaceholder.updatedContract
+      })
+    ).toBe(true);
+
+    // Real user content (name, projects, contact destination) also unlocks BLUEPRINT without usePlaceholderCopy
+    const realContent = "Maya Lin Studio; Projects: Orbital Stage & Atlas Docs; Contact: maya@lin.studio";
+    expect(hasRealUserContent(realContent)).toBe(true);
+    expect(hasRealUserContent("best defaults")).toBe(false);
+    expect(hasRealUserContent("TBD")).toBe(false);
+
+    const mergedRealContent = validateAndMergeInterrogationAnswers(
+      undefined,
+      round1,
+      {
+        ...defaultAnswers,
+        "visual-archetype": "editorial-studio",
+        "content-brand-projects-contact": realContent
+      },
+      "quick",
+      { isWebUi: true }
+    );
+    expect(mergedRealContent.updatedContract.visualArchetype).toBe("editorial-studio");
+    expect(mergedRealContent.updatedContract.contentVerified).toBe(true);
+    expect(mergedRealContent.readyForBlueprint).toBe(true);
+  });
 });

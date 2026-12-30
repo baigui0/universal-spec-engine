@@ -20,7 +20,8 @@ const EXPECTED_TOOLS = [
   "compile_blueprint",
   "compile_tasks",
   "verify_build_conformance",
-  "verify_runtime_execution"
+  "verify_runtime_execution",
+  "spec_engine_status"
 ] as const;
 
 const createdTempDirs: string[] = [];
@@ -246,8 +247,8 @@ describe("Phase 6 CLI packaging & release smoke tests", () => {
 
       expect(pkg.name).toBe("universal-spec-engine");
       expect(ENGINE_NAME).toBe("universal-spec-engine");
-      expect(pkg.version).toBe("1.1.0");
-      expect(ENGINE_VERSION).toBe("1.1.0");
+      expect(pkg.version).toBe("1.2.0");
+      expect(ENGINE_VERSION).toBe("1.2.0");
       expect(pkg.license).toBe("MIT");
       expect(pkg.private).toBeUndefined();
       expect(pkg.bin?.["universal-spec-engine"]).toBe("./dist/index.js");
@@ -290,7 +291,7 @@ describe("Phase 6 CLI packaging & release smoke tests", () => {
 
       expect(versionRes.code).toBe(0);
       expect(versionRes.stdout).toBe("");
-      expect(versionRes.stderr).toContain("universal-spec-engine 1.1.0");
+      expect(versionRes.stderr).toContain("universal-spec-engine 1.2.0");
 
       expect(helpRes.code).toBe(0);
       expect(helpRes.stdout).toBe("");
@@ -401,7 +402,7 @@ describe("Phase 6 CLI packaging & release smoke tests", () => {
           initResp.result as { serverInfo?: { name?: string; version?: string } }
         ).serverInfo;
         expect(serverInfo?.name).toBe("universal-spec-engine");
-        expect(serverInfo?.version).toBe("1.1.0");
+        expect(serverInfo?.version).toBe("1.2.0");
 
         child.stdin.write(
           `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`

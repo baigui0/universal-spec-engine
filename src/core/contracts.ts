@@ -1,7 +1,11 @@
 import { z } from "zod";
 
 export const ENGINE_NAME = "universal-spec-engine";
-export const ENGINE_VERSION = "1.1.0";
+export const ENGINE_VERSION = "1.2.0";
+
+export const CRAFT_TIERS = ["high-craft", "functional", "minimal"] as const;
+export const CraftTierSchema = z.enum(CRAFT_TIERS);
+export type CraftTier = z.infer<typeof CraftTierSchema>;
 
 export const PHASE_ORDER = [
   "DECODE",
@@ -67,6 +71,67 @@ export const DecodeDomainSchema = z.enum([
 ]);
 export type DecodeDomain = z.infer<typeof DecodeDomainSchema>;
 
+export const VISUAL_ARCHETYPES = [
+  "product-stage",
+  "editorial-studio",
+  "interactive-engineering-lab"
+] as const;
+export const VisualArchetypeSchema = z.enum(VISUAL_ARCHETYPES);
+export type VisualArchetype = z.infer<typeof VisualArchetypeSchema>;
+
+export const AUTO_PICK_BEST_OPTION = "Auto-Pick Best" as const;
+
+export const QUICK_TASTE_VISUAL_THEMES = [
+  "Dark Minimal",
+  "Clean Light",
+  "High-Contrast Brand",
+  AUTO_PICK_BEST_OPTION
+] as const;
+export const QuickTasteVisualThemeSchema = z.enum(QUICK_TASTE_VISUAL_THEMES);
+export type QuickTasteVisualTheme = z.infer<typeof QuickTasteVisualThemeSchema>;
+
+export const ResolvedQuickTasteThemeSchema = z.enum([
+  "Dark Minimal",
+  "Clean Light",
+  "High-Contrast Brand"
+]);
+export type ResolvedQuickTasteTheme = z.infer<typeof ResolvedQuickTasteThemeSchema>;
+
+export const QuickTastePreferencesSchema = z.strictObject({
+  appTypeAndGoal: z.string().trim().min(1).max(200).optional(),
+  visualTheme: QuickTasteVisualThemeSchema.optional(),
+  stackOrReferenceStyle: z.string().trim().min(1).max(200).optional(),
+  autoPickBest: z.boolean().optional()
+});
+export type QuickTastePreferences = z.infer<typeof QuickTastePreferencesSchema>;
+
+export const QuickTasteQuestionSchema = z.strictObject({
+  id: z.enum(["app-type-and-goal", "visual-theme", "stack-or-reference-style"]),
+  number: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  question: z.string().trim().min(1),
+  recommendedOptions: z.array(z.string().trim().min(1)).min(3).max(4),
+  defaultOption: z.literal(AUTO_PICK_BEST_OPTION)
+});
+export type QuickTasteQuestion = z.infer<typeof QuickTasteQuestionSchema>;
+
+export const QuickTasteDiscoverySchema = z.strictObject({
+  status: z.literal("awaiting_taste_or_autopick"),
+  singleChoiceShortcut: z.string().trim().min(1),
+  promptText: z.string().trim().min(1),
+  questions: z.array(QuickTasteQuestionSchema).length(3)
+});
+export type QuickTasteDiscovery = z.infer<typeof QuickTasteDiscoverySchema>;
+
+export const LockedQuickTasteSchema = z.strictObject({
+  appTypeAndGoal: z.string().trim().min(1).max(200),
+  visualTheme: ResolvedQuickTasteThemeSchema,
+  stackOrReferenceStyle: z.string().trim().min(1).max(200),
+  suggestedVisualArchetype: VisualArchetypeSchema,
+  usedAutoPick: z.boolean(),
+  confirmationSummary: z.string().trim().min(1)
+});
+export type LockedQuickTaste = z.infer<typeof LockedQuickTasteSchema>;
+
 export const ProjectTrackSchema = z.enum(["quick", "standard", "enterprise"]);
 export type ProjectTrack = z.infer<typeof ProjectTrackSchema>;
 
@@ -76,7 +141,8 @@ export const DecodeContractSchema = z.strictObject({
   targetPlatforms: z.array(z.string().trim().min(1)).min(1),
   stackCandidates: z.array(StackCandidateSchema),
   track: ProjectTrackSchema.optional(),
-  customDocsHosts: z.array(z.string().trim().min(1)).max(20).optional()
+  customDocsHosts: z.array(z.string().trim().min(1)).max(20).optional(),
+  tastePreferences: QuickTastePreferencesSchema.optional()
 });
 export type DecodeContract = z.infer<typeof DecodeContractSchema>;
 
@@ -111,6 +177,44 @@ export const ResearchContractSchema = z.strictObject({
 });
 export type ResearchContract = z.infer<typeof ResearchContractSchema>;
 
+export const MOTION_TRIGGERS = [
+  "mount",
+  "scroll-scrub",
+  "viewport-enter",
+  "pointer-spring"
+] as const;
+export const MotionTriggerSchema = z.enum(MOTION_TRIGGERS);
+export type MotionTrigger = z.infer<typeof MotionTriggerSchema>;
+
+export const MOTION_MECHANISMS = [
+  "gsap",
+  "lenis",
+  "motion",
+  "lottie-web",
+  "canvas-sequence"
+] as const;
+export const MotionMechanismSchema = z.enum(MOTION_MECHANISMS);
+export type MotionMechanism = z.infer<typeof MotionMechanismSchema>;
+
+export const MotionChoreographyEntrySchema = z.strictObject({
+  section: z.string().trim().min(1).max(120),
+  trigger: MotionTriggerSchema,
+  mechanism: MotionMechanismSchema,
+  interactiveState: z.string().trim().min(1).max(240)
+});
+export type MotionChoreographyEntry = z.infer<typeof MotionChoreographyEntrySchema>;
+
+export const VISUAL_ASSET_KINDS = ["svg", "lottie-json", "webp-frames"] as const;
+export const VisualAssetKindSchema = z.enum(VISUAL_ASSET_KINDS);
+export type VisualAssetKind = z.infer<typeof VisualAssetKindSchema>;
+
+export const VisualAssetPlanEntrySchema = z.strictObject({
+  path: z.string().trim().min(1).max(200),
+  kind: VisualAssetKindSchema,
+  purpose: z.string().trim().min(1).max(240)
+});
+export type VisualAssetPlanEntry = z.infer<typeof VisualAssetPlanEntrySchema>;
+
 export const InterrogateRoundSchema = z.strictObject({
   round: z.number().int().positive(),
   questions: z.array(z.string().trim().min(1)).min(1),
@@ -121,7 +225,12 @@ export type InterrogateRound = z.infer<typeof InterrogateRoundSchema>;
 export const InterrogateContractSchema = z.strictObject({
   rounds: z.array(InterrogateRoundSchema).min(1),
   lockedRequirements: z.array(z.string().trim().min(1)).min(1),
-  userConfirmed: z.literal(true)
+  userConfirmed: z.literal(true),
+  visualArchetype: VisualArchetypeSchema.optional(),
+  usePlaceholderCopy: z.boolean().optional(),
+  contentVerified: z.boolean().optional(),
+  highCraftSecurityDefaultsLocked: z.boolean().optional(),
+  lockedTaste: LockedQuickTasteSchema.optional()
 });
 export type InterrogateContract = z.infer<typeof InterrogateContractSchema>;
 
@@ -257,6 +366,11 @@ export const BlueprintContractSchema = z.strictObject({
     .array(BlueprintDecisionSchema)
     .max(MAX_BLUEPRINT_ARCHITECTURE_DECISIONS),
   resolvedAssumptions: z.array(z.string().trim().min(1).max(400)).max(50),
+  visualArchetype: VisualArchetypeSchema.optional(),
+  craftTier: CraftTierSchema.optional(),
+  motionChoreography: z.array(MotionChoreographyEntrySchema).min(1).max(20).optional(),
+  visualAssetPlan: z.array(VisualAssetPlanEntrySchema).min(1).max(20).optional(),
+  owaspSecurityChecklist: z.array(z.string().trim().min(1).max(300)).min(1).max(12).optional(),
   specMarkdown: z.string().min(1),
   constitutionMarkdown: z.string().min(1)
 });
@@ -488,7 +602,13 @@ export const DriftFindingCodeSchema = z.enum([
   "SHORTCUT_MARKER_DETECTED",
   "CREDENTIAL_LEAK_RISK",
   "CHANGED_FILES_TRUNCATED",
-  "GIT_UNAVAILABLE"
+  "GIT_UNAVAILABLE",
+  "DEAD_DEPENDENCY_UNIMPORTED",
+  "MISSING_VISUAL_ASSETS",
+  "SHALLOW_MILESTONE_STUB",
+  "ANTI_SLOP_PARTICLE_CANVAS",
+  "ANTI_SLOP_STATIC_UI",
+  "OWASP_SECURITY_VIOLATION"
 ]);
 export type DriftFindingCode = z.infer<typeof DriftFindingCodeSchema>;
 
@@ -509,6 +629,8 @@ export const DriftSummarySchema = z.strictObject({
   sensitiveConfigCount: z.number().int().nonnegative(),
   stackDriftCount: z.number().int().nonnegative(),
   hygieneIssueCount: z.number().int().nonnegative(),
+  craftIssueCount: z.number().int().nonnegative(),
+  securityIssueCount: z.number().int().nonnegative(),
   criticalCount: z.number().int().nonnegative(),
   highCount: z.number().int().nonnegative(),
   mediumCount: z.number().int().nonnegative(),
@@ -541,6 +663,7 @@ export const DriftReportContractSchema = z.strictObject({
   verifiedAt: z.iso.datetime(),
   summary: DriftSummarySchema,
   findings: z.array(DriftFindingSchema).max(MAX_DRIFT_FINDINGS),
+  fixDirectives: z.array(z.string()),
   reportMarkdown: z.string().min(1)
 });
 export type DriftReportContract = z.infer<typeof DriftReportContractSchema>;
@@ -586,6 +709,54 @@ export const ManualChecklistItemSchema = z.strictObject({
 });
 export type ManualChecklistItem = z.infer<typeof ManualChecklistItemSchema>;
 
+export const VisualCraftRouteTelemetrySchema = z.strictObject({
+  route: z.string().min(1),
+  fontsStatus: z.string().min(1),
+  fontsLoaded: z.boolean(),
+  h1FontSizePx: z.number().nonnegative().nullable(),
+  bodyFontSizePx: z.number().nonnegative().nullable(),
+  headingScaleRatio: z.number().nonnegative().nullable(),
+  typographyHierarchyPassed: z.boolean(),
+  scrollHeight: z.number().nonnegative(),
+  innerHeight: z.number().nonnegative(),
+  sufficientScrollDepth: z.boolean(),
+  totalScrollDeltaElements: z.number().int().nonnegative(),
+  hasScrollProgression: z.boolean(),
+  reducedMotionStuckCount: z.number().int().nonnegative(),
+  reducedMotionPassed: z.boolean(),
+  visibleImgCount: z.number().int().nonnegative(),
+  brokenImgCount: z.number().int().nonnegative(),
+  mediaPassed: z.boolean()
+});
+export type VisualCraftRouteTelemetry = z.infer<typeof VisualCraftRouteTelemetrySchema>;
+
+export const VisualCraftTelemetrySchema = z.strictObject({
+  enabled: z.boolean(),
+  craftTier: CraftTierSchema,
+  passed: z.boolean(),
+  routes: z.array(VisualCraftRouteTelemetrySchema)
+});
+export type VisualCraftTelemetry = z.infer<typeof VisualCraftTelemetrySchema>;
+
+export const SecurityHeadersRouteAuditSchema = z.strictObject({
+  route: z.string().min(1),
+  xContentTypeOptions: z.string().nullable(),
+  referrerPolicy: z.string().nullable(),
+  contentSecurityPolicy: z.string().nullable(),
+  xFrameOptions: z.string().nullable(),
+  hasFrameProtection: z.boolean(),
+  missingHeaders: z.array(z.string()),
+  passed: z.boolean()
+});
+export type SecurityHeadersRouteAudit = z.infer<typeof SecurityHeadersRouteAuditSchema>;
+
+export const SecurityHeadersAuditSchema = z.strictObject({
+  enforced: z.boolean(),
+  passed: z.boolean(),
+  routes: z.array(SecurityHeadersRouteAuditSchema)
+});
+export type SecurityHeadersAudit = z.infer<typeof SecurityHeadersAuditSchema>;
+
 export const VerifyRuntimeExecutionInputSchema = z.strictObject({
   projectHandle: ProjectHandleSchema.optional(),
   workspacePath: z.string().trim().min(1).max(1024),
@@ -599,6 +770,7 @@ export const VerifyRuntimeExecutionInputSchema = z.strictObject({
   serverUrl: z.string().trim().min(1).optional(),
   startScript: z.enum(ALLOWLISTED_SERVER_SCRIPTS).optional(),
   interactiveSmoke: z.boolean().default(true),
+  craftAudit: z.boolean().optional(),
   skipBuild: z.boolean().default(false),
   skipTests: z.boolean().default(false),
   strict: z.boolean().default(false)
@@ -623,6 +795,8 @@ export const VerifyRuntimeExecutionReportSchema = z.strictObject({
   serverUrlUsed: z.string().trim().min(1).nullable(),
   tasks: z.array(TaskRunRecordSchema),
   routes: z.array(RouteTelemetrySchema),
+  visualCraftTelemetry: VisualCraftTelemetrySchema.nullable(),
+  securityHeadersAudit: SecurityHeadersAuditSchema.nullable(),
   manualChecklist: z.array(ManualChecklistItemSchema),
   blockingFailures: z.array(z.string()),
   warnings: z.array(z.string()),

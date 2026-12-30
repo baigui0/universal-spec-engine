@@ -54,9 +54,13 @@ import {
   MAX_BLUEPRINT_REQUIREMENTS,
   MAX_DAG_TASKS,
   MAX_DRIFT_FINDINGS,
+  LockedQuickTasteSchema,
+  MotionChoreographyEntrySchema,
   PhaseSchema,
   ProjectHandleSchema,
   ProjectStateSchema,
+  QuickTasteDiscoverySchema,
+  QuickTastePreferencesSchema,
   ResolvedRuntimeModeSchema,
   RuntimeVerdictSchema,
   SHA256_HEX_REGEX,
@@ -64,9 +68,16 @@ import {
   TaskGraphContractSchema,
   VerifyRuntimeExecutionInputSchema,
   VerifyRuntimeExecutionReportSchema,
+  VisualAssetPlanEntrySchema,
   isBlueprintContractV1,
   type LastRuntimeVerificationSummary
 } from "./core/contracts.js";
+import type { ProEnvLike } from "./bridge/entitlement.js";
+import { registerUnifiedMcpBridge } from "./bridge/unified-mcp-bridge.js";
+import {
+  buildQuickTasteDiscoveryPrompt,
+  resolveQuickTastePreferences
+} from "./core/quick-taste.js";
 import { CdpProbeError } from "./core/cdp-ui-probe.js";
 import {
   DriftVerifierError,
@@ -83,10 +94,12 @@ import {
   InterrogationAnswerMapSchema,
   InterrogationError,
   InterrogationRoundSchema,
+  buildBestDefaultAnswersForRound,
   buildElicitationFormSchema,
   generateInterrogationRound,
   validateAndMergeInterrogationAnswers
 } from "./core/interrogation.js";
+import { isWebUiProject } from "./core/web-craft.js";
 import {
   VerifiedStackManifestSchema,
   buildVerifiedStackManifest,
@@ -125,6 +138,12 @@ import {
 } from "./core/workspace.js";
 import { resolveDefaultDataDir } from "./core/data-dir.js";
 
+export interface SpecEngineServerBridgeDeps {
+  readonly env?: ProEnvLike | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
 export interface SpecEngineServerDeps {
   readonly stateMachine?: ProjectStateMachine | undefined;
   readonly httpClient?: HardenedHttpClient | undefined;
@@ -132,6 +151,7 @@ export interface SpecEngineServerDeps {
   readonly dataDir?: string | undefined;
   readonly maxRetainedTasks?: number | undefined;
   readonly runtimeVerifierDeps?: RuntimeVerifierDeps | undefined;
+  readonly proBridge?: SpecEngineServerBridgeDeps | undefined;
 }
 
 const GateStatusSchema = z.strictObject({
@@ -147,7 +167,10 @@ const InitProjectOutputSchema = z.strictObject({
   projectHandle: ProjectHandleSchema,
   currentPhase: PhaseSchema,
   state: ProjectStateSchema,
-  gateStatus: GateStatusSchema
+  gateStatus: GateStatusSchema,
+  quickTasteDiscovery: QuickTasteDiscoverySchema.optional(),
+  lockedTaste: LockedQuickTasteSchema.optional(),
+  lockedTasteConfirmation: z.string().optional()
 });
 
 const DEFAULT_TASK_TTL_MS = 2 * 60 * 1000;
@@ -329,6 +352,10 @@ const RunInterrogationRoundInputSchema = z.strictObject({
   projectHandle: ProjectHandleSchema,
   roundNumber: z.number().int().min(1).max(3).optional(),
   answers: InterrogationAnswerMapSchema.optional(),
+  usePlaceholderCopy: z.boolean().optional(),
+  useBestDefaults: z.boolean().optional(),
+  tastePreferences: QuickTastePreferencesSchema.optional(),
+  quickTasteAutoPick: z.boolean().optional(),
   preferNativeElicitation: z.boolean().default(true)
 });
 
@@ -342,6 +369,9 @@ const RunInterrogationRoundOutputSchema = z.strictObject({
   completedRounds: z.number().int().nonnegative().optional(),
   readyForBlueprint: z.boolean().optional(),
   requestedSchema: z.record(z.string(), z.unknown()).optional(),
+  quickTasteDiscovery: QuickTasteDiscoverySchema.optional(),
+  lockedTaste: LockedQuickTasteSchema.optional(),
+  lockedTasteConfirmation: z.string().optional(),
   gateStatus: GateStatusSchema
 });
 
@@ -366,7 +396,9 @@ const CompileBlueprintInputSchema = z
       .array(ArchitectureDecisionInputSchema)
       .max(MAX_BLUEPRINT_ARCHITECTURE_DECISIONS)
       .optional(),
-    extraPrinciples: z.array(z.string().trim().min(1).max(400)).max(MAX_BLUEPRINT_PRINCIPLES).optional()
+    extraPrinciples: z.array(z.string().trim().min(1).max(400)).max(MAX_BLUEPRINT_PRINCIPLES).optional(),
+    motionChoreography: z.array(MotionChoreographyEntrySchema).min(1).max(20).optional(),
+    visualAssetPlan: z.array(VisualAssetPlanEntrySchema).min(1).max(20).optional()
   })
   .refine((data) => data.handle !== undefined || data.projectHandle !== undefined, {
     message: "Either handle or projectHandle must be provided."
@@ -427,6 +459,7 @@ const VerifyBuildConformanceOutputSchema = z.strictObject({
   reportHash: z.string().regex(SHA256_HEX_REGEX),
   summary: DriftSummarySchema,
   findings: z.array(DriftFindingSchema).max(MAX_DRIFT_FINDINGS),
+  fixDirectives: z.array(z.string()),
   reportMarkdown: z.string().min(1),
   report: DriftReportContractSchema
 });
@@ -781,11 +814,24 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
             : args;
         const state = await stateMachine.createProject(normalizedDecode);
         const gateStatus = await stateMachine.getGateStatus(state.projectHandle);
+        const lockedTaste =
+          normalizedDecode.tastePreferences !== undefined
+            ? resolveQuickTastePreferences(normalizedDecode.tastePreferences, normalizedDecode)
+            : undefined;
+        const quickTasteDiscovery =
+          lockedTaste === undefined ? buildQuickTasteDiscoveryPrompt(normalizedDecode) : undefined;
         const output = {
           projectHandle: state.projectHandle,
           currentPhase: state.currentPhase,
           state,
           gateStatus: serializeGateStatus(gateStatus),
+          ...(quickTasteDiscovery !== undefined ? { quickTasteDiscovery } : {}),
+          ...(lockedTaste !== undefined
+            ? {
+                lockedTaste,
+                lockedTasteConfirmation: lockedTaste.confirmationSummary
+              }
+            : {}),
           ...(state.lastRuntimeVerification !== undefined
             ? { lastRuntimeVerification: state.lastRuntimeVerification }
             : {})
@@ -1128,18 +1174,68 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
 
         const panel = selectRolePanel(project, { detailLevel: "full" });
         const round = generateInterrogationRound(project, panel, args.roundNumber);
+        const isWebUi = isWebUiProject(project);
+        const explicitTastePrefs =
+          args.tastePreferences ??
+          (args.quickTasteAutoPick === true ? { autoPickBest: true } : undefined);
+        const effectiveTastePrefs = explicitTastePrefs ?? project.decode.tastePreferences;
+        const resolvedTaste =
+          effectiveTastePrefs !== undefined
+            ? resolveQuickTastePreferences(effectiveTastePrefs, project.decode)
+            : project.interrogate?.lockedTaste;
 
-        if (args.answers !== undefined) {
+        if (
+          args.answers !== undefined ||
+          args.useBestDefaults === true ||
+          explicitTastePrefs !== undefined
+        ) {
+          const autoFillDefaults =
+            args.useBestDefaults === true ||
+            (args.answers === undefined && explicitTastePrefs !== undefined);
+          const baseDefaults = autoFillDefaults
+            ? buildBestDefaultAnswersForRound(project, round, {
+                usePlaceholderCopy: args.usePlaceholderCopy
+              })
+            : {};
+          if (
+            autoFillDefaults &&
+            resolvedTaste !== undefined &&
+            round.questions.some((q) => q.id === "visual-archetype") &&
+            args.answers?.["visual-archetype"] === undefined
+          ) {
+            baseDefaults["visual-archetype"] = resolvedTaste.suggestedVisualArchetype;
+          }
+          const mergedRawAnswers: Record<string, unknown> = {
+            ...baseDefaults,
+            ...(args.answers ?? {})
+          };
+          if (
+            args.usePlaceholderCopy !== undefined &&
+            round.questions.some((q) => q.id === "use-placeholder-copy") &&
+            mergedRawAnswers["use-placeholder-copy"] === undefined
+          ) {
+            mergedRawAnswers["use-placeholder-copy"] = args.usePlaceholderCopy;
+          }
+
           const merged = validateAndMergeInterrogationAnswers(
             project.interrogate,
             round,
-            args.answers,
-            project.decode.track ?? "standard"
+            mergedRawAnswers,
+            project.decode.track ?? "standard",
+            {
+              usePlaceholderCopy: args.usePlaceholderCopy,
+              useBestDefaults: args.useBestDefaults ?? explicitTastePrefs !== undefined,
+              isWebUi
+            }
           );
+          const contractWithTaste =
+            resolvedTaste !== undefined
+              ? { ...merged.updatedContract, lockedTaste: resolvedTaste }
+              : merged.updatedContract;
           ctx.mcpReq.signal.throwIfAborted();
           const updatedState = await stateMachine.recordInterrogation(
             args.projectHandle,
-            merged.updatedContract
+            contractWithTaste
           );
           const gateStatus = await stateMachine.getGateStatus(updatedState.projectHandle);
 
@@ -1151,6 +1247,12 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
             sanitizedAnswers: merged.sanitizedAnswers,
             completedRounds: merged.completedRounds,
             readyForBlueprint: merged.readyForBlueprint,
+            ...(resolvedTaste !== undefined
+              ? {
+                  lockedTaste: resolvedTaste,
+                  lockedTasteConfirmation: resolvedTaste.confirmationSummary
+                }
+              : {}),
             gateStatus: serializeGateStatus(gateStatus)
           };
 
@@ -1159,6 +1261,11 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
             structuredContent: output
           };
         }
+
+        const quickTasteDiscovery =
+          round.roundNumber === 1 && resolvedTaste === undefined
+            ? buildQuickTasteDiscoveryPrompt(project.decode)
+            : undefined;
 
         const formSchema = buildElicitationFormSchema(round);
         const clientCaps = server.server.getClientCapabilities();
@@ -1180,7 +1287,12 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
                 project.interrogate,
                 round,
                 rawContent,
-                project.decode.track ?? "standard"
+                project.decode.track ?? "standard",
+                {
+                  usePlaceholderCopy: args.usePlaceholderCopy,
+                  useBestDefaults: args.useBestDefaults,
+                  isWebUi
+                }
               );
               ctx.mcpReq.signal.throwIfAborted();
               const updatedState = await stateMachine.recordInterrogation(
@@ -1243,6 +1355,13 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
           currentPhase: project.currentPhase,
           round,
           requestedSchema: formSchema as unknown as Record<string, unknown>,
+          ...(quickTasteDiscovery !== undefined ? { quickTasteDiscovery } : {}),
+          ...(resolvedTaste !== undefined
+            ? {
+                lockedTaste: resolvedTaste,
+                lockedTasteConfirmation: resolvedTaste.confirmationSummary
+              }
+            : {}),
           gateStatus: serializeGateStatus(gateStatus)
         };
 
@@ -1349,7 +1468,11 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
           ...(args.architectureDecisions !== undefined
             ? { architectureDecisions: args.architectureDecisions }
             : {}),
-          ...(args.extraPrinciples !== undefined ? { extraPrinciples: args.extraPrinciples } : {})
+          ...(args.extraPrinciples !== undefined ? { extraPrinciples: args.extraPrinciples } : {}),
+          ...(args.motionChoreography !== undefined
+            ? { motionChoreography: args.motionChoreography }
+            : {}),
+          ...(args.visualAssetPlan !== undefined ? { visualAssetPlan: args.visualAssetPlan } : {})
         });
 
         const updatedState = await stateMachine.recordBlueprint(targetHandle, blueprint);
@@ -1495,6 +1618,7 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
           reportHash: report.reportHash,
           summary: report.summary,
           findings: report.findings,
+          fixDirectives: report.fixDirectives,
           reportMarkdown: report.reportMarkdown,
           report
         };
@@ -1567,6 +1691,13 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
             });
         };
 
+        const blueprintCraftTier = isBlueprintContractV1(project.blueprint)
+          ? project.blueprint.craftTier
+          : undefined;
+        const blueprintConstitutionMarkdown = isBlueprintContractV1(project.blueprint)
+          ? project.blueprint.constitutionMarkdown
+          : undefined;
+
         const report = await verifyRuntimeExecution(
           {
             projectHandle: targetHandle,
@@ -1577,6 +1708,11 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
             ...(args.serverUrl !== undefined ? { serverUrl: args.serverUrl } : {}),
             ...(args.startScript !== undefined ? { startScript: args.startScript } : {}),
             interactiveSmoke: args.interactiveSmoke,
+            ...(args.craftAudit !== undefined ? { craftAudit: args.craftAudit } : {}),
+            ...(blueprintCraftTier !== undefined ? { projectCraftTier: blueprintCraftTier } : {}),
+            ...(blueprintConstitutionMarkdown !== undefined
+              ? { projectConstitutionMarkdown: blueprintConstitutionMarkdown }
+              : {}),
             skipBuild: args.skipBuild,
             skipTests: args.skipTests,
             strict: args.strict,
@@ -1688,6 +1824,13 @@ export function createSpecEngineServer(deps?: SpecEngineServerDeps): McpServer {
       };
     }
   );
+
+  registerUnifiedMcpBridge(server, {
+    layer1ToolsCount: 11,
+    env: deps?.proBridge?.env,
+    fetchImpl: deps?.proBridge?.fetchImpl,
+    timeoutMs: deps?.proBridge?.timeoutMs
+  });
 
   return server;
 }

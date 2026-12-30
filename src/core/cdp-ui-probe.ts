@@ -114,6 +114,8 @@ export interface CdpProbeOptions {
   readonly url: string;
   readonly routes?: readonly string[] | undefined;
   readonly interactiveSmoke?: boolean | undefined;
+  readonly craftAudit?: boolean | undefined;
+  readonly securityHeaderAudit?: boolean | undefined;
   readonly hydrationTimeoutMs?: number | undefined;
   readonly launchTimeoutMs?: number | undefined;
   readonly routeTimeoutMs?: number | undefined;
@@ -153,6 +155,46 @@ export interface CdpInteractiveSmokeResult {
   readonly popupsClosed: number;
 }
 
+export interface CdpSecurityHeadersSnapshot {
+  readonly xContentTypeOptions: string | null;
+  readonly referrerPolicy: string | null;
+  readonly contentSecurityPolicy: string | null;
+  readonly xFrameOptions: string | null;
+  readonly hasFrameProtection: boolean;
+  readonly missingHeaders: readonly string[];
+  readonly headerSource: "cdp" | "http" | "none";
+}
+
+export interface CdpScrollStepDelta {
+  readonly targetRatio: number;
+  readonly scrollY: number;
+  readonly changedElementsCount: number;
+}
+
+export interface CdpCraftTelemetry {
+  readonly enabled: boolean;
+  readonly fontsStatus: string;
+  readonly fontsLoaded: boolean;
+  readonly h1FontSizePx: number | null;
+  readonly bodyFontSizePx: number | null;
+  readonly headingScaleRatio: number | null;
+  readonly typographyHierarchyPassed: boolean;
+  readonly scrollHeight: number;
+  readonly innerHeight: number;
+  readonly sufficientScrollDepth: boolean;
+  readonly scrollSteps: readonly CdpScrollStepDelta[];
+  readonly totalScrollDeltaElements: number;
+  readonly hasScrollProgression: boolean;
+  readonly reducedMotionEmulated: boolean;
+  readonly reducedMotionStuckCount: number;
+  readonly reducedMotionStuckSelectors: readonly string[];
+  readonly reducedMotionPassed: boolean;
+  readonly visibleImgCount: number;
+  readonly brokenImgCount: number;
+  readonly brokenImgSrcs: readonly string[];
+  readonly mediaPassed: boolean;
+}
+
 export interface CdpRouteProbeResult {
   readonly route: string;
   readonly url: string;
@@ -170,6 +212,8 @@ export interface CdpRouteProbeResult {
   readonly serverErrors: readonly CdpNetworkIssue[];
   readonly ignoredAuthOrFavicon: readonly CdpNetworkIssue[];
   readonly interactiveSmoke: CdpInteractiveSmokeResult;
+  readonly securityHeaders?: CdpSecurityHeadersSnapshot | undefined;
+  readonly craftTelemetry?: CdpCraftTelemetry | undefined;
   readonly findings: readonly CdpFinding[];
   readonly durationMs: number;
 }
@@ -251,6 +295,102 @@ const InteractiveScanResultSchema = z.object({
     })
   )
 });
+
+interface CraftTypographyMediaSnapshot {
+  readonly fontsStatus: string;
+  readonly h1FontSizePx: number | null;
+  readonly bodyFontSizePx: number | null;
+  readonly visibleImgCount: number;
+  readonly brokenImgSrcs: readonly string[];
+}
+
+const CraftTypographyMediaSnapshotSchema = z.object({
+  fontsStatus: z.string(),
+  h1FontSizePx: z.number().nonnegative().nullable(),
+  bodyFontSizePx: z.number().nonnegative().nullable(),
+  visibleImgCount: z.number().int().nonnegative(),
+  brokenImgSrcs: z.array(z.string())
+});
+
+interface CraftScrollChoreographySnapshot {
+  readonly scrollHeight: number;
+  readonly innerHeight: number;
+  readonly steps: readonly CdpScrollStepDelta[];
+  readonly totalDeltaElements: number;
+}
+
+const CraftScrollChoreographySnapshotSchema = z.object({
+  scrollHeight: z.number().nonnegative(),
+  innerHeight: z.number().nonnegative(),
+  steps: z.array(
+    z.object({
+      targetRatio: z.number().nonnegative(),
+      scrollY: z.number().nonnegative(),
+      changedElementsCount: z.number().int().nonnegative()
+    })
+  ),
+  totalDeltaElements: z.number().int().nonnegative()
+});
+
+interface CraftReducedMotionSnapshot {
+  readonly stuckHiddenCount: number;
+  readonly stuckElementSelectors: readonly string[];
+}
+
+const CraftReducedMotionSnapshotSchema = z.object({
+  stuckHiddenCount: z.number().int().nonnegative(),
+  stuckElementSelectors: z.array(z.string())
+});
+
+/**
+ * Extracts and audits OWASP HTTP security headers from a case-insensitive header record.
+ */
+export function auditSecurityHeaders(
+  rawHeaders: Readonly<Record<string, string | null | undefined>>,
+  source: "cdp" | "http" | "none"
+): CdpSecurityHeadersSnapshot {
+  const lowered = new Map<string, string>();
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (typeof v === "string") {
+      const cleaned = sanitizeExternalText(v, 360).trim();
+      if (cleaned !== "") {
+        lowered.set(k.toLowerCase(), cleaned);
+      }
+    }
+  }
+
+  const xContentTypeOptions = lowered.get("x-content-type-options") ?? null;
+  const referrerPolicy = lowered.get("referrer-policy") ?? null;
+  const contentSecurityPolicy = lowered.get("content-security-policy") ?? null;
+  const xFrameOptions = lowered.get("x-frame-options") ?? null;
+
+  const missingHeaders: string[] = [];
+  if (xContentTypeOptions === null || xContentTypeOptions.toLowerCase() !== "nosniff") {
+    missingHeaders.push("X-Content-Type-Options: nosniff");
+  }
+  if (referrerPolicy === null || referrerPolicy === "") {
+    missingHeaders.push("Referrer-Policy");
+  }
+  if (contentSecurityPolicy === null || contentSecurityPolicy === "") {
+    missingHeaders.push("Content-Security-Policy");
+  }
+  const hasFrameProtection =
+    (xFrameOptions !== null && xFrameOptions !== "") ||
+    (contentSecurityPolicy !== null && /\bframe-ancestors\b/i.test(contentSecurityPolicy));
+  if (!hasFrameProtection) {
+    missingHeaders.push("X-Frame-Options or CSP frame-ancestors");
+  }
+
+  return {
+    xContentTypeOptions,
+    referrerPolicy,
+    contentSecurityPolicy,
+    xFrameOptions,
+    hasFrameProtection,
+    missingHeaders,
+    headerSource: source
+  };
+}
 
 /**
  * Validates that a URL uses http/https and resolves strictly to a loopback hostname
@@ -1110,19 +1250,158 @@ const INTERACTIVE_SCAN_EXPRESSION = `(() => {
   return { safeControls, skippedControls };
 })()`;
 
+const CRAFT_TYPOGRAPHY_MEDIA_EXPRESSION = `(async () => {
+  if (document.fonts && document.fonts.ready) {
+    await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]);
+  }
+  const fontsStatus = document.fonts && typeof document.fonts.status === "string"
+    ? document.fonts.status
+    : "unavailable";
+  const bodyStyle = document.body ? window.getComputedStyle(document.body) : null;
+  const bodyFontSizePx = bodyStyle ? Number.parseFloat(bodyStyle.fontSize) : NaN;
+  const h1 = document.querySelector("h1");
+  const h1Style = h1 ? window.getComputedStyle(h1) : null;
+  const h1FontSizePx = h1Style ? Number.parseFloat(h1Style.fontSize) : NaN;
+  const imgs = Array.from(document.querySelectorAll("img"));
+  let visibleImgCount = 0;
+  const brokenImgSrcs = [];
+  for (let i = 0; i < imgs.length && i < 100; i += 1) {
+    const img = imgs[i];
+    const style = window.getComputedStyle(img);
+    const rect = img.getBoundingClientRect();
+    if (style.display === "none" || style.visibility === "hidden" || rect.width <= 0 || rect.height <= 0) {
+      continue;
+    }
+    visibleImgCount += 1;
+    if (!img.complete || img.naturalWidth <= 0) {
+      const src = img.currentSrc || img.getAttribute("src") || "(no src)";
+      if (brokenImgSrcs.length < 10) {
+        brokenImgSrcs.push(String(src).slice(0, 160));
+      }
+    }
+  }
+  return {
+    fontsStatus,
+    h1FontSizePx: Number.isFinite(h1FontSizePx) ? h1FontSizePx : null,
+    bodyFontSizePx: Number.isFinite(bodyFontSizePx) ? bodyFontSizePx : null,
+    visibleImgCount,
+    brokenImgSrcs
+  };
+})()`;
+
+const CRAFT_SCROLL_CHOREOGRAPHY_EXPRESSION = `(async () => {
+  const root = document.documentElement;
+  const scrollHeight = Math.max(
+    root ? root.scrollHeight : 0,
+    document.body ? document.body.scrollHeight : 0
+  );
+  const innerHeight = window.innerHeight || 0;
+  const els = Array.from(
+    document.querySelectorAll("section, main > div, article, [data-section], [data-animate], header, footer")
+  ).slice(0, 40);
+  const capture = () =>
+    els.map((el) => {
+      const rect = el.getBoundingClientRect();
+      const st = window.getComputedStyle(el);
+      return {
+        docTop: Math.round(rect.top + window.scrollY),
+        docLeft: Math.round(rect.left + window.scrollX),
+        w: Math.round(rect.width),
+        h: Math.round(rect.height),
+        transform: st.transform || "none",
+        opacity: st.opacity || "1"
+      };
+    });
+  const nextFrames = () =>
+    new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 40)))
+    );
+  window.scrollTo(0, 0);
+  await nextFrames();
+  let prev = capture();
+  const ratios = [0.25, 0.5, 0.85];
+  const steps = [];
+  let totalDeltaElements = 0;
+  for (const ratio of ratios) {
+    const targetY = Math.round(scrollHeight * ratio);
+    window.scrollTo(0, targetY);
+    await nextFrames();
+    const curr = capture();
+    let changed = 0;
+    for (let i = 0; i < curr.length; i += 1) {
+      const a = prev[i];
+      const b = curr[i];
+      if (
+        !a ||
+        !b ||
+        Math.abs(a.docTop - b.docTop) > 1 ||
+        Math.abs(a.docLeft - b.docLeft) > 1 ||
+        Math.abs(a.w - b.w) > 1 ||
+        Math.abs(a.h - b.h) > 1 ||
+        a.transform !== b.transform ||
+        a.opacity !== b.opacity
+      ) {
+        changed += 1;
+      }
+    }
+    totalDeltaElements += changed;
+    steps.push({
+      targetRatio: ratio,
+      scrollY: Math.round(window.scrollY || targetY),
+      changedElementsCount: changed
+    });
+    prev = curr;
+  }
+  window.scrollTo(0, 0);
+  return { scrollHeight, innerHeight, steps, totalDeltaElements };
+})()`;
+
+const CRAFT_REDUCED_MOTION_EXPRESSION = `(async () => {
+  await new Promise((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 60)))
+  );
+  const candidates = Array.from(
+    document.querySelectorAll("main, h1, h2, h3, p, section, article, [data-section]")
+  ).slice(0, 60);
+  const stuckElementSelectors = [];
+  for (const el of candidates) {
+    if (el.getAttribute("aria-hidden") === "true") continue;
+    const st = window.getComputedStyle(el);
+    if (st.display === "none") continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 1 && rect.height <= 1) continue;
+    const op = Number.parseFloat(st.opacity);
+    if (st.visibility === "hidden" || op === 0) {
+      const tag = (el.tagName || "el").toLowerCase();
+      const idPart = el.id ? "#" + el.id : "";
+      const cls = typeof el.className === "string" && el.className.trim() !== ""
+        ? "." + el.className.trim().split(/\\s+/).slice(0, 2).join(".")
+        : "";
+      if (stuckElementSelectors.length < 10) {
+        stuckElementSelectors.push((tag + idPart + cls).slice(0, 80));
+      }
+    }
+  }
+  return {
+    stuckHiddenCount: stuckElementSelectors.length,
+    stuckElementSelectors
+  };
+})()`;
+
 async function evaluateJson<T>(
   client: CdpClient,
   expression: string,
   schema: z.ZodType<T>,
   sessionId: string | undefined,
-  timeoutMs: number
+  timeoutMs: number,
+  awaitPromise = false
 ): Promise<T | null> {
   const result = await client.send(
     "Runtime.evaluate",
     {
       expression,
       returnByValue: true,
-      awaitPromise: false
+      awaitPromise
     },
     { sessionId, timeoutMs }
   );
@@ -1272,6 +1551,8 @@ export async function runCdpUiProbe(options: CdpProbeOptions): Promise<CdpUiProb
   }
 
   const interactiveSmoke = options.interactiveSmoke ?? true;
+  const craftAudit = options.craftAudit ?? false;
+  const securityHeaderAudit = options.securityHeaderAudit ?? craftAudit;
   const hydrationTimeoutMs = options.hydrationTimeoutMs ?? DEFAULT_HYDRATION_TIMEOUT_MS;
   const launchTimeoutMs = options.launchTimeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS;
   const routeTimeoutMs = options.routeTimeoutMs ?? DEFAULT_ROUTE_TIMEOUT_MS;
@@ -1356,6 +1637,7 @@ export async function runCdpUiProbe(options: CdpProbeOptions): Promise<CdpUiProb
       }
 
       let documentStatus: number | null = null;
+      let documentHeaders: Record<string, string> | null = null;
       let documentRequestId: string | null = null;
       let navigationError: string | null = null;
       let externalRedirectUrl: string | null = null;
@@ -1440,6 +1722,15 @@ export async function runCdpUiProbe(options: CdpProbeOptions): Promise<CdpUiProb
 
           if (isDoc) {
             documentStatus = status;
+            if (isRecord(responseObj["headers"])) {
+              const extracted: Record<string, string> = {};
+              for (const [hk, hv] of Object.entries(responseObj["headers"])) {
+                if (typeof hv === "string") {
+                  extracted[hk] = hv;
+                }
+              }
+              documentHeaders = extracted;
+            }
             if (!isLoopback) {
               externalRedirectUrl = externalRedirectUrl ?? cleanUrl;
             }
@@ -1608,6 +1899,171 @@ export async function runCdpUiProbe(options: CdpProbeOptions): Promise<CdpUiProb
           snapshot !== null && snapshot.href !== ""
             ? sanitizeUrlForOutput(snapshot.href)
             : routeUrl.toString();
+
+        const securityHeadersSnapshot =
+          documentHeaders !== null || securityHeaderAudit
+            ? auditSecurityHeaders(
+                documentHeaders ?? {},
+                documentHeaders !== null ? "cdp" : "none"
+              )
+            : undefined;
+
+        let craftTelemetry: CdpCraftTelemetry | undefined;
+        const craftFindings: CdpFinding[] = [];
+
+        if (
+          craftAudit &&
+          navigationError === null &&
+          externalRedirectUrl === null &&
+          (documentStatus === null || documentStatus < 400)
+        ) {
+          const typoMedia = await evaluateJson(
+            client,
+            CRAFT_TYPOGRAPHY_MEDIA_EXPRESSION,
+            CraftTypographyMediaSnapshotSchema,
+            sessionId,
+            routeTimeoutMs,
+            true
+          );
+          const scrollChoreo = await evaluateJson(
+            client,
+            CRAFT_SCROLL_CHOREOGRAPHY_EXPRESSION,
+            CraftScrollChoreographySnapshotSchema,
+            sessionId,
+            routeTimeoutMs,
+            true
+          );
+
+          let reducedMotionSnap: CraftReducedMotionSnapshot | null = null;
+          let reducedMotionEmulated = false;
+          try {
+            await client.send(
+              "Emulation.setEmulatedMedia",
+              { features: [{ name: "prefers-reduced-motion", value: "reduce" }] },
+              { sessionId, timeoutMs: routeTimeoutMs }
+            );
+            reducedMotionEmulated = true;
+            reducedMotionSnap = await evaluateJson(
+              client,
+              CRAFT_REDUCED_MOTION_EXPRESSION,
+              CraftReducedMotionSnapshotSchema,
+              sessionId,
+              routeTimeoutMs,
+              true
+            );
+          } finally {
+            try {
+              await client.send(
+                "Emulation.setEmulatedMedia",
+                { features: [] },
+                { sessionId, timeoutMs: routeTimeoutMs }
+              );
+            } catch (emulationResetErr: unknown) {
+              void emulationResetErr;
+            }
+          }
+
+          if (typoMedia === null || scrollChoreo === null || reducedMotionSnap === null) {
+            craftFindings.push({
+              severity: "FAIL",
+              code: "CRAFT_AUDIT_EVAL_FAILED",
+              message: "Deep CDP craft audit failed to evaluate one or more browser telemetry probes."
+            });
+          } else {
+            const fontsLoaded = typoMedia.fontsStatus === "loaded";
+            const headingScaleRatio =
+              typoMedia.h1FontSizePx !== null &&
+              typoMedia.bodyFontSizePx !== null &&
+              typoMedia.bodyFontSizePx > 0
+                ? Math.round((typoMedia.h1FontSizePx / typoMedia.bodyFontSizePx) * 100) / 100
+                : null;
+            const typographyHierarchyPassed =
+              headingScaleRatio !== null && headingScaleRatio >= 2.0;
+            const sufficientScrollDepth =
+              scrollChoreo.innerHeight > 0 &&
+              scrollChoreo.scrollHeight >= scrollChoreo.innerHeight * 2.2;
+            const hasScrollProgression = scrollChoreo.totalDeltaElements > 0;
+            const reducedMotionPassed = reducedMotionSnap.stuckHiddenCount === 0;
+            const brokenImgSrcs = sanitizeExternalList(typoMedia.brokenImgSrcs, 10, 160);
+            const mediaPassed = brokenImgSrcs.length === 0;
+            const stuckSelectors = sanitizeExternalList(
+              reducedMotionSnap.stuckElementSelectors,
+              10,
+              80
+            );
+
+            craftTelemetry = {
+              enabled: true,
+              fontsStatus: sanitizeExternalText(typoMedia.fontsStatus, 32),
+              fontsLoaded,
+              h1FontSizePx: typoMedia.h1FontSizePx,
+              bodyFontSizePx: typoMedia.bodyFontSizePx,
+              headingScaleRatio,
+              typographyHierarchyPassed,
+              scrollHeight: scrollChoreo.scrollHeight,
+              innerHeight: scrollChoreo.innerHeight,
+              sufficientScrollDepth,
+              scrollSteps: scrollChoreo.steps,
+              totalScrollDeltaElements: scrollChoreo.totalDeltaElements,
+              hasScrollProgression,
+              reducedMotionEmulated,
+              reducedMotionStuckCount: reducedMotionSnap.stuckHiddenCount,
+              reducedMotionStuckSelectors: stuckSelectors,
+              reducedMotionPassed,
+              visibleImgCount: typoMedia.visibleImgCount,
+              brokenImgCount: brokenImgSrcs.length,
+              brokenImgSrcs,
+              mediaPassed
+            };
+
+            if (!fontsLoaded) {
+              craftFindings.push({
+                severity: "FAIL",
+                code: "FONTS_NOT_LOADED",
+                message: `Web fonts did not reach loaded state (document.fonts.status="${craftTelemetry.fontsStatus}").`
+              });
+            }
+            if (!typographyHierarchyPassed) {
+              craftFindings.push({
+                severity: "FAIL",
+                code: "TYPOGRAPHY_HIERARCHY_WEAK",
+                message:
+                  headingScaleRatio === null
+                    ? "Primary heading (<h1>) missing or computed fontSize unavailable for typography hierarchy check (>= 2.0x body)."
+                    : `Primary heading (<h1>) fontSize scale ratio is ${headingScaleRatio}x body (${typoMedia.h1FontSizePx}px / ${typoMedia.bodyFontSizePx}px), below required >= 2.0x.`
+              });
+            }
+            if (!sufficientScrollDepth) {
+              craftFindings.push({
+                severity: "FAIL",
+                code: "SHALLOW_STATIC_PAGE",
+                message: `Showcase page scrollHeight (${scrollChoreo.scrollHeight}px) is shallower than 2.2x innerHeight (${Math.round(scrollChoreo.innerHeight * 2.2)}px).`
+              });
+            }
+            if (!hasScrollProgression) {
+              craftFindings.push({
+                severity: "FAIL",
+                code: "ZERO_SCROLL_CHOREOGRAPHY",
+                message:
+                  "Zero bounding-box, transform, or opacity changes detected across 25%, 50%, and 85% scroll positions."
+              });
+            }
+            if (!reducedMotionPassed) {
+              craftFindings.push({
+                severity: "FAIL",
+                code: "REDUCED_MOTION_STUCK_HIDDEN",
+                message: `${reducedMotionSnap.stuckHiddenCount} primary content element(s) remained stuck at opacity: 0 or visibility: hidden under prefers-reduced-motion: reduce (${stuckSelectors.join(", ") || "content"}).`
+              });
+            }
+            if (!mediaPassed) {
+              craftFindings.push({
+                severity: "FAIL",
+                code: "BROKEN_IMAGE_MEDIA",
+                message: `${brokenImgSrcs.length} visible <img> element(s) failed to load cleanly: ${brokenImgSrcs.join(", ")}.`
+              });
+            }
+          }
+        }
 
         // Safe interactive smoke pass
         const clickedLabels: string[] = [];
@@ -1784,6 +2240,23 @@ export async function runCdpUiProbe(options: CdpProbeOptions): Promise<CdpUiProb
             message: `Horizontal overflow detected (scrollWidth=${snapshot?.scrollWidth ?? 0} > innerWidth=${snapshot?.innerWidth ?? 0} + 16).`
           });
         }
+        if (
+          securityHeaderAudit &&
+          securityHeadersSnapshot !== undefined &&
+          securityHeadersSnapshot.missingHeaders.length > 0 &&
+          navigationError === null &&
+          externalRedirectUrl === null &&
+          (documentStatus === null || documentStatus < 400)
+        ) {
+          findings.push({
+            severity: "FAIL",
+            code: "SECURITY_HEADER_MISSING",
+            message: `Document response missing required OWASP security header(s): ${securityHeadersSnapshot.missingHeaders.join(", ")}.`
+          });
+        }
+        for (const cf of craftFindings) {
+          findings.push(cf);
+        }
 
         const hasFail = findings.some((f) => f.severity === "FAIL");
         const hasWarn = findings.some((f) => f.severity === "WARN");
@@ -1812,6 +2285,10 @@ export async function runCdpUiProbe(options: CdpProbeOptions): Promise<CdpUiProb
             skippedControls,
             popupsClosed
           },
+          ...(securityHeadersSnapshot !== undefined
+            ? { securityHeaders: securityHeadersSnapshot }
+            : {}),
+          ...(craftTelemetry !== undefined ? { craftTelemetry } : {}),
           findings,
           durationMs: Date.now() - routeStartMs
         });

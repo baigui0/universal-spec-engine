@@ -1234,7 +1234,8 @@ describe("MCP server spawned stdio JSON-RPC handshake", () => {
         "compile_blueprint",
         "compile_tasks",
         "verify_build_conformance",
-        "verify_runtime_execution"
+        "verify_runtime_execution",
+        "spec_engine_status"
       ]);
 
       // 4. tools/call init_project
@@ -4240,5 +4241,254 @@ describe("MCP server spawned stdio JSON-RPC handshake", () => {
     expect(stateOut.state.blueprint?.stackLock).toEqual(bpOut.blueprint.stackLock);
 
     await server2.close();
+  });
+
+  it("enforces non-dev visual archetypes, real-content/placeholder gate, craft/OWASP blueprint, and multi-milestone tasks for web_app projects", async () => {
+    const dataDir = await makeTempDir();
+    const stateMachine = new ProjectStateMachine({ dataDir });
+    const httpClient = createMockHttpClient((_reqPath, hostname) => {
+      if (hostname === "api.deps.dev") {
+        return {
+          statusCode: 200,
+          body: {
+            versionKey: { system: "NPM", name: "next", version: "15.1.0" },
+            isDeprecated: false,
+            licenses: ["MIT"],
+            advisoryKeys: []
+          }
+        };
+      }
+      if (hostname === "api.osv.dev") {
+        return { statusCode: 200, body: { vulns: [] } };
+      }
+      return { statusCode: 404, body: {} };
+    });
+
+    const registry = createDefaultAdapterRegistry(httpClient);
+    const server = createSpecEngineServer({ stateMachine, httpClient, registry, dataDir });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await clientTransport.start();
+    const client = new InProcessJsonRpcClient(clientTransport);
+
+    await client.request("initialize", {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "vitest-web-craft-e2e", version: "1.1.0" }
+    });
+    await client.notify("notifications/initialized");
+
+    const initResp = await client.request("tools/call", {
+      name: "init_project",
+      arguments: {
+        goal: "Build a dark-glass Product Stage showcase website",
+        domain: "web_app",
+        targetPlatforms: ["web"],
+        stackCandidates: [{ ecosystem: "npm", name: "next", version: "15.1.0" }],
+        track: "quick"
+      }
+    });
+    const handle = (
+      initResp.result as { structuredContent: { projectHandle: string } }
+    ).structuredContent.projectHandle;
+
+    await client.request("tools/call", {
+      name: "run_stack_research",
+      arguments: { projectHandle: handle }
+    });
+
+    // 1. useBestDefaults: true locks High-Craft & Security defaults, but WITHOUT real content or usePlaceholderCopy: true
+    // compile_blueprint MUST stay GATE_BLOCKED.
+    const bestDefaultsResp = await client.request("tools/call", {
+      name: "run_interrogation_round",
+      arguments: {
+        projectHandle: handle,
+        roundNumber: 1,
+        useBestDefaults: true
+      }
+    });
+    const bestDefaultsOut = (
+      bestDefaultsResp.result as {
+        isError?: boolean;
+        structuredContent: {
+          readyForBlueprint: boolean;
+          gateStatus: { canAdvance: boolean; blockingReasons: string[] };
+        };
+      }
+    ).structuredContent;
+    expect(bestDefaultsOut.readyForBlueprint).toBe(false);
+    expect(bestDefaultsOut.gateStatus.canAdvance).toBe(false);
+    expect(bestDefaultsOut.gateStatus.blockingReasons.join(" ")).toContain("usePlaceholderCopy");
+
+    const blockedBpResp = await client.request("tools/call", {
+      name: "compile_blueprint",
+      arguments: { handle }
+    });
+    expect((blockedBpResp.result as { isError: boolean }).isError).toBe(true);
+    expect(
+      JSON.parse(
+        (blockedBpResp.result as { content: Array<{ text: string }> }).content[0]?.text ?? "{}"
+      ).error.code
+    ).toBe("GATE_BLOCKED");
+
+    // 2. Explicit usePlaceholderCopy: true unlocks compile_blueprint
+    const unlockResp = await client.request("tools/call", {
+      name: "run_interrogation_round",
+      arguments: {
+        projectHandle: handle,
+        roundNumber: 1,
+        useBestDefaults: true,
+        usePlaceholderCopy: true
+      }
+    });
+    const unlockOut = (
+      unlockResp.result as {
+        structuredContent: {
+          readyForBlueprint: boolean;
+          gateStatus: { canAdvance: boolean };
+        };
+      }
+    ).structuredContent;
+    expect(unlockOut.readyForBlueprint).toBe(true);
+    expect(unlockOut.gateStatus.canAdvance).toBe(true);
+
+    // 3. compile_blueprint injects Motion Choreography Table, public/ Visual Asset Plan, and OWASP Security Constitution
+    const bpResp = await client.request("tools/call", {
+      name: "compile_blueprint",
+      arguments: { handle }
+    });
+    if ((bpResp.result as { isError?: boolean }).isError) {
+      throw new Error(`compile_blueprint failed unexpectedly: ${JSON.stringify(bpResp.result)}`);
+    }
+    const bpOut = (
+      bpResp.result as {
+        isError?: boolean;
+        structuredContent: {
+          specMarkdown: string;
+          constitutionMarkdown: string;
+          blueprint: { requirements: Array<{ id: string }> };
+        };
+      }
+    ).structuredContent;
+    expect(bpOut.specMarkdown).toContain("## Motion Choreography Table");
+    expect(bpOut.specMarkdown).toContain("## `public/` Visual Asset Plan");
+    expect(bpOut.constitutionMarkdown).toContain("## Mandatory OWASP & Web Security Constitution");
+    expect(bpOut.constitutionMarkdown).toContain("Content-Security-Policy");
+
+    // 4. compile_tasks rejects shallow single-pass stub and auto-synthesizes 4 vertical-slice milestones
+    const shallowTasksResp = await client.request("tools/call", {
+      name: "compile_tasks",
+      arguments: {
+        handle,
+        tasks: [
+          {
+            id: "TASK-001",
+            title: "Single pass stub",
+            description: "Do everything in one file.",
+            requirementIds: bpOut.blueprint.requirements.map((r) => r.id),
+            fileWhitelist: ["src/app/page.tsx"],
+            verificationGates: ["npm run build passes"]
+          }
+        ]
+      }
+    });
+    expect((shallowTasksResp.result as { isError: boolean }).isError).toBe(true);
+    expect(
+      JSON.parse(
+        (shallowTasksResp.result as { content: Array<{ text: string }> }).content[0]?.text ?? "{}"
+      ).error.code
+    ).toBe("SHALLOW_BUILD_REJECTED");
+
+    const validTasksResp = await client.request("tools/call", {
+      name: "compile_tasks",
+      arguments: { handle }
+    });
+    const validTasksOut = (
+      validTasksResp.result as {
+        isError?: boolean;
+        structuredContent: {
+          waveCount: number;
+          tasksMarkdown: string;
+        };
+      }
+    ).structuredContent;
+    expect((validTasksResp.result as { isError?: boolean }).isError).not.toBe(true);
+    expect(validTasksOut.waveCount).toBeGreaterThanOrEqual(4);
+    expect(validTasksOut.tasksMarkdown).toContain("## Vertical-Slice Milestones");
+    expect(validTasksOut.tasksMarkdown).toContain("Milestone 1 (Design System & public/ Assets)");
+    expect(validTasksOut.tasksMarkdown).toContain(
+      "Milestone 2 (Pinned/Interactive Hero Choreography)"
+    );
+    expect(validTasksOut.tasksMarkdown).toContain(
+      "Milestone 3 (Deep Case-Study / Interactive Views)"
+    );
+    expect(validTasksOut.tasksMarkdown).toContain("Milestone 4 (Security Hardening & Tests)");
+
+    // 5. verify_build_conformance rejects AI-slop web workspace with actionable file:line fixDirectives
+    const slopWs = await makeTempDir();
+    mkdirSync(path.join(slopWs, "public"), { recursive: true });
+    mkdirSync(path.join(slopWs, "src", "app"), { recursive: true });
+    writeFileSync(
+      path.join(slopWs, "package.json"),
+      JSON.stringify({
+        name: "slop-e2e",
+        dependencies: { next: "^15.1.0", gsap: "^3.12.7", zod: "^4.6.7" }
+      }),
+      "utf8"
+    );
+    writeFileSync(
+      path.join(slopWs, "src", "app", "page.tsx"),
+      [
+        'import React from "react";',
+        "export default function Page() {",
+        "  const anim = (c: HTMLCanvasElement) => {",
+        '    const ctx = c.getContext("2d");',
+        "    const loop = () => {",
+        "      if (ctx) ctx.arc(Math.random() * 10, 5, 2, 0, Math.PI * 2);",
+        "      requestAnimationFrame(loop);",
+        "    };",
+        "    loop();",
+        "  };",
+        '  return <main><canvas ref={(el) => { if (el) anim(el); }} /><a href="https://x.com" target="_blank">X</a></main>;',
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+
+    const slopVerifyResp = await client.request("tools/call", {
+      name: "verify_build_conformance",
+      arguments: {
+        handle,
+        workspaceRoot: slopWs
+      }
+    });
+    expect(slopVerifyResp.error).toBeUndefined();
+    const slopVerifyOut = (
+      slopVerifyResp.result as {
+        isError?: boolean;
+        structuredContent: {
+          verdict: string;
+          fixDirectives: string[];
+          summary: { craftIssueCount: number; securityIssueCount: number };
+        };
+      }
+    ).structuredContent;
+    expect(slopVerifyOut.verdict).toBe("FAIL");
+    expect(slopVerifyOut.summary.craftIssueCount).toBeGreaterThanOrEqual(4);
+    expect(slopVerifyOut.summary.securityIssueCount).toBeGreaterThanOrEqual(4);
+    expect(
+      slopVerifyOut.fixDirectives.some((d) => d.includes("[DEAD_DEPENDENCY_UNIMPORTED]"))
+    ).toBe(true);
+    expect(
+      slopVerifyOut.fixDirectives.some((d) => d.includes("[MISSING_VISUAL_ASSETS]"))
+    ).toBe(true);
+    expect(
+      slopVerifyOut.fixDirectives.some((d) => d.includes("[ANTI_SLOP_PARTICLE_CANVAS]"))
+    ).toBe(true);
+    expect(
+      slopVerifyOut.fixDirectives.some((d) => d.includes("[OWASP_SECURITY_VIOLATION]"))
+    ).toBe(true);
+
+    await server.close();
   });
 });

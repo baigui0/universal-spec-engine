@@ -1,6 +1,6 @@
 {
   "name": "universal-spec-engine",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Hardened, deterministic 11-tool MCP architecture & spec-driven verification engine with closed-loop static drift checks and live CDP runtime/UI verification across 8 software categories.",
   "license": "MIT",
   "repository": {

@@ -22,6 +22,7 @@ import {
   type TraceabilityRow,
   type UniversalCategory
 } from "./contracts.js";
+import { isMultiMilestoneWebBuild } from "./web-craft.js";
 
 export type TaskGraphErrorCode =
   | "INVALID_TASK_INPUT"
@@ -33,6 +34,7 @@ export type TaskGraphErrorCode =
   | "UNKNOWN_REQUIREMENT_REF"
   | "UNCOVERED_REQUIREMENTS"
   | "UNSAFE_VERIFICATION_GATE"
+  | "SHALLOW_BUILD_REJECTED"
   | "LEGACY_BLUEPRINT_UNSUPPORTED";
 
 export class TaskGraphError extends Error {
@@ -453,7 +455,207 @@ function buildRequirementTaskDescription(req: EarsRequirement): string {
   }
 }
 
-function synthesizeTasksFromBlueprint(blueprint: BlueprintContract): MicroTaskInput[] {
+function synthesizeWebMilestoneTasks(blueprint: BlueprintContract): MicroTaskInput[] {
+  const sortedReqs = [...blueprint.requirements].sort((a, b) => compareUtf16(a.id, b.id));
+  const allReqIds = sortedReqs.map((r) => r.id);
+  const firstReqId = allReqIds[0] ?? "REQ-001";
+  const craftReq =
+    sortedReqs.find((r) => r.category === "visual-craft" || /motion|choreograph|asset|archetype/i.test(r.title)) ??
+    sortedReqs[0];
+  const securityReq =
+    sortedReqs.find((r) => r.category === "owasp-security" || r.category === "security" || /owasp|security|header/i.test(r.title)) ??
+    sortedReqs[sortedReqs.length - 1];
+  const craftReqId = craftReq?.id ?? firstReqId;
+  const securityReqId = securityReq?.id ?? firstReqId;
+  const stackSummary = blueprint.stackLock
+    .slice(0, 3)
+    .map((s) => `${s.name}@${s.resolvedVersion}`)
+    .join(", ");
+
+  const assetWhitelistRaw = (blueprint.visualAssetPlan ?? [])
+    .map((asset) => asset.path)
+    .slice(0, MAX_TASK_FILES);
+  const assetWhitelist =
+    assetWhitelistRaw.length > 0
+      ? assetWhitelistRaw
+      : [
+          "public/svg/brand-mark.svg",
+          "public/lottie/stage-motion.json",
+          "public/frames/stage-001.webp"
+        ];
+
+  const synthesized: MicroTaskInput[] = [
+    {
+      id: "TASK-001",
+      title: "Milestone 1: Design System Tokens & Layout Shell",
+      description: sanitizeMarkdownText(
+        `Initialize ${blueprint.mode} web design tokens, typography scale, and layout shell locked to manifest ${blueprint.manifestHash.slice(0, 12)}${stackSummary.length > 0 ? ` (${stackSummary})` : ""}.`,
+        400
+      ),
+      stage: "setup",
+      requirementIds: allReqIds,
+      dependsOn: [],
+      fileWhitelist: ["package.json", "src/app/layout.tsx", "src/styles/tokens.css"],
+      verificationGates: [
+        "Verify lockfile matches manifestHash and design system tokens build with exit status 0"
+      ],
+      estimatedMinutes: 15
+    },
+    {
+      id: "TASK-002",
+      title: "Milestone 1: Bespoke public/ Visual Assets (SVG, Lottie, WebP)",
+      description: sanitizeMarkdownText(
+        `Author custom SVG, Lottie JSON, and WebP scroll-frame assets under public/ per visualAssetPlan with zero 2D floating-dot particle loops.`,
+        400
+      ),
+      stage: "foundational",
+      requirementIds: [craftReqId],
+      dependsOn: ["TASK-001"],
+      fileWhitelist: assetWhitelist,
+      verificationGates: [
+        "Verify all planned public/ visual assets exist and render without banned particle loops"
+      ],
+      estimatedMinutes: 20
+    },
+    {
+      id: "TASK-003",
+      title: "Milestone 2: Pinned & Interactive Hero Choreography",
+      description: sanitizeMarkdownText(
+        `Implement pinned/scrubbed hero stage choreography (${blueprint.visualArchetype ?? "product-stage"}) with GSAP/Lenis/Motion triggers and prefers-reduced-motion support.`,
+        400
+      ),
+      stage: "implementation",
+      requirementIds: [craftReqId],
+      dependsOn: ["TASK-002"],
+      fileWhitelist: [
+        "src/components/hero/HeroStage.tsx",
+        "src/lib/motion/choreography.ts",
+        "tests/unit/hero-choreography.test.ts"
+      ],
+      verificationGates: [
+        "Verify hero choreography triggers, reduced-motion fallback, and hero unit tests pass"
+      ],
+      estimatedMinutes: 25
+    },
+    {
+      id: "TASK-004",
+      title: "Milestone 3: Deep Case-Study & Interactive Views",
+      description: sanitizeMarkdownText(
+        "Build deep case-study chapters, interactive inspection views, and verified real or opted-in showcase content.",
+        400
+      ),
+      stage: "implementation",
+      requirementIds: [firstReqId],
+      dependsOn: ["TASK-003"],
+      fileWhitelist: [
+        "src/components/views/CaseStudyView.tsx",
+        "src/data/showcase-content.ts",
+        "tests/unit/showcase-views.test.ts"
+      ],
+      verificationGates: [
+        "Verify deep case-study and interactive view navigation, responsiveness, and unit tests pass"
+      ],
+      estimatedMinutes: 25
+    }
+  ];
+
+  const m3TaskIds: string[] = ["TASK-004"];
+  let nextSeq = 5;
+  for (const req of sortedReqs) {
+    if (req.id === firstReqId || req.id === craftReqId || req.id === securityReqId) {
+      continue;
+    }
+    const taskId = formatTaskId(nextSeq);
+    nextSeq += 1;
+    m3TaskIds.push(taskId);
+    const slug = `${req.id.toLowerCase()}-${slugifyTitle(req.title)}`;
+    synthesized.push({
+      id: taskId,
+      title: sanitizeMarkdownText(`Milestone 3: [${req.delta}] ${req.title}`, 120),
+      description: buildRequirementTaskDescription(req),
+      stage: "implementation",
+      requirementIds: [req.id],
+      dependsOn: ["TASK-003"],
+      fileWhitelist: [`src/features/${slug}.ts`, `tests/unit/${slug}.test.ts`],
+      verificationGates: [req.verificationOracle, "Run module unit tests and strict typecheck with 0 errors"],
+      estimatedMinutes: 15
+    });
+  }
+
+  let securityDeps: readonly string[] = m3TaskIds;
+  if (m3TaskIds.length > MAX_TASK_DEPS) {
+    const batchIds: string[] = [];
+    const totalBatches = Math.ceil(m3TaskIds.length / MAX_TASK_DEPS);
+    for (let batchIdx = 1; batchIdx <= totalBatches; batchIdx += 1) {
+      const start = (batchIdx - 1) * MAX_TASK_DEPS;
+      const end = Math.min(start + MAX_TASK_DEPS, m3TaskIds.length);
+      const batchTaskId = formatTaskId(nextSeq);
+      nextSeq += 1;
+      batchIds.push(batchTaskId);
+      synthesized.push({
+        id: batchTaskId,
+        title: sanitizeMarkdownText(`Milestone 3 Batch ${batchIdx} Verification`, 120),
+        description: `Verify Milestone 3 vertical slices batch ${batchIdx}.`,
+        stage: "verification",
+        requirementIds: [firstReqId],
+        dependsOn: m3TaskIds.slice(start, end),
+        fileWhitelist: [`tests/unit/milestone3-batch-${batchIdx}.test.ts`],
+        verificationGates: ["Run Milestone 3 batch unit tests with exit status 0"],
+        estimatedMinutes: 15
+      });
+    }
+    securityDeps = batchIds;
+  }
+
+  const securityTaskId = formatTaskId(nextSeq);
+  nextSeq += 1;
+  synthesized.push({
+    id: securityTaskId,
+    title: "Milestone 4: OWASP Security Hardening & Input Validation",
+    description:
+      "Enforce Content-Security-Policy, X-Content-Type-Options, Referrer-Policy, server-side schema validation, rate-limiting/honeypot, rel=noopener noreferrer, DOM sanitization, and zero exposed client secrets.",
+    stage: "verification",
+    requirementIds: [securityReqId],
+    dependsOn: [...securityDeps],
+    fileWhitelist: [
+      "src/lib/security/headers.ts",
+      "src/lib/security/validation.ts",
+      "tests/unit/security-hardening.test.ts"
+    ],
+    verificationGates: [
+      "Verify OWASP security headers, Zod input validation, rate-limit/honeypot, link attributes, and zero NEXT_PUBLIC_* secrets"
+    ],
+    estimatedMinutes: 20
+  });
+
+  const finalVerifyId = formatTaskId(nextSeq);
+  synthesized.push({
+    id: finalVerifyId,
+    title: "Milestone 4: End-to-End Web Conformance & Security Tests",
+    description: sanitizeMarkdownText(
+      `Execute full conformance, visual layout, security, and regression tests across ${sortedReqs.length} EARS requirement(s) for blueprint ${blueprint.blueprintHash.slice(0, 12)}.`,
+      400
+    ),
+    stage: "verification",
+    requirementIds: allReqIds,
+    dependsOn: [securityTaskId],
+    fileWhitelist: ["tests/integration/conformance.test.ts"],
+    verificationGates: [
+      "Execute full offline security, layout, and integration test suite with exit status 0"
+    ],
+    estimatedMinutes: 15
+  });
+
+  return synthesized;
+}
+
+function synthesizeTasksFromBlueprint(
+  project: ProjectState,
+  blueprint: BlueprintContract
+): MicroTaskInput[] {
+  if (isMultiMilestoneWebBuild(project, blueprint)) {
+    return synthesizeWebMilestoneTasks(blueprint);
+  }
   const primaryCategory = blueprint.categories[0] ?? "standalone_apps";
   const profile = CATEGORY_TASK_PROFILES[primaryCategory];
   const sortedReqs = [...blueprint.requirements].sort((a, b) => compareUtf16(a.id, b.id));
@@ -752,6 +954,117 @@ function normalizeExplicitTasks(
   return drafts;
 }
 
+interface MilestoneMatcher {
+  readonly name: string;
+  readonly matches: (task: MicroTask) => boolean;
+}
+
+const WEB_MILESTONE_MATCHERS: readonly MilestoneMatcher[] = [
+  {
+    name: "Milestone 1 (Design System & public/ Assets)",
+    matches: (t) => {
+      const text = `${t.title} ${t.description} ${t.fileWhitelist.join(" ")}`.toLowerCase();
+      return (
+        t.stage === "setup" ||
+        t.stage === "foundational" ||
+        /\b(?:design[- ]?system|tokens?|layout|public\/|assets?|svg|lottie|webp)\b/i.test(text)
+      );
+    }
+  },
+  {
+    name: "Milestone 2 (Pinned/Interactive Hero Choreography)",
+    matches: (t) => {
+      const text = `${t.title} ${t.description} ${t.fileWhitelist.join(" ")}`.toLowerCase();
+      return (
+        t.stage === "implementation" &&
+        /\b(?:hero|choreograph|pinned|stage|motion|scroll|gsap|lenis|lottie)\b/i.test(text)
+      );
+    }
+  },
+  {
+    name: "Milestone 3 (Deep Case-Study / Interactive Views)",
+    matches: (t) => {
+      const text = `${t.title} ${t.description} ${t.fileWhitelist.join(" ")}`.toLowerCase();
+      return (
+        t.stage === "implementation" &&
+        /\b(?:case[- ]?stud(?:y|ies)|interactive|views?|details?|showcase|explorer|lab|projects?|sections?|pages?)\b/i.test(
+          text
+        )
+      );
+    }
+  },
+  {
+    name: "Milestone 4 (Security Hardening & Tests)",
+    matches: (t) => {
+      const text = `${t.title} ${t.description} ${t.fileWhitelist.join(" ")}`.toLowerCase();
+      return (
+        t.stage === "verification" ||
+        /\b(?:security|owasp|csp|headers?|validation|hardening|tests?|conformance|audit|e2e)\b/i.test(
+          text
+        )
+      );
+    }
+  }
+];
+
+function enforceMultiMilestoneWebDecomposition(
+  tasks: readonly MicroTask[],
+  waves: readonly TaskWave[]
+): void {
+  if (tasks.length < 4 || waves.length < 4) {
+    throw new TaskGraphError(
+      "SHALLOW_BUILD_REJECTED",
+      `Standard/high-craft web builds require at least 4 decomposed vertical-slice tasks across 4 waves (Design System & public/ Assets -> Pinned/Interactive Hero Choreography -> Deep Case-Study/Interactive Views -> Security Hardening & Tests); received ${tasks.length} task(s) across ${waves.length} wave(s).`
+    );
+  }
+
+  const m1Candidates = tasks.filter(WEB_MILESTONE_MATCHERS[0]!.matches);
+  const m2Candidates = tasks.filter(WEB_MILESTONE_MATCHERS[1]!.matches);
+  const m3Candidates = tasks.filter(WEB_MILESTONE_MATCHERS[2]!.matches);
+  const m4Candidates = tasks.filter(WEB_MILESTONE_MATCHERS[3]!.matches);
+
+  const missing: string[] = [];
+  if (m1Candidates.length === 0) missing.push(WEB_MILESTONE_MATCHERS[0]!.name);
+  if (m2Candidates.length === 0) missing.push(WEB_MILESTONE_MATCHERS[1]!.name);
+  if (m3Candidates.length === 0) missing.push(WEB_MILESTONE_MATCHERS[2]!.name);
+  if (m4Candidates.length === 0) missing.push(WEB_MILESTONE_MATCHERS[3]!.name);
+
+  if (missing.length > 0) {
+    throw new TaskGraphError(
+      "SHALLOW_BUILD_REJECTED",
+      `Standard/high-craft web builds cannot collapse into a shallow stub; missing decomposed milestone(s): ${missing.join(", ")}.`
+    );
+  }
+
+  // Verify there exists an ordered 4-milestone vertical-slice progression across distinct waves: w1 < w2 < w3 < w4
+  let hasOrderedChain = false;
+  for (const t1 of m1Candidates) {
+    for (const t2 of m2Candidates) {
+      if (t2.id === t1.id || t2.wave <= t1.wave) continue;
+      for (const t3 of m3Candidates) {
+        if (t3.id === t1.id || t3.id === t2.id || t3.wave <= t2.wave) continue;
+        for (const t4 of m4Candidates) {
+          if (t4.id === t1.id || t4.id === t2.id || t4.id === t3.id || t4.wave <= t3.wave) {
+            continue;
+          }
+          hasOrderedChain = true;
+          break;
+        }
+        if (hasOrderedChain) break;
+      }
+      if (hasOrderedChain) break;
+    }
+    if (hasOrderedChain) break;
+  }
+
+  if (!hasOrderedChain) {
+    throw new TaskGraphError(
+      "SHALLOW_BUILD_REJECTED",
+      "Standard/high-craft web builds require strictly ordered waves across all 4 milestones: Design System & public/ Assets -> Pinned/Interactive Hero Choreography -> Deep Case-Study/Interactive Views -> Security Hardening & Tests."
+    );
+  }
+}
+
 function renderTasksMarkdown(params: {
   readonly goal: string;
   readonly projectHandle: string;
@@ -761,6 +1074,7 @@ function renderTasksMarkdown(params: {
   readonly manifestHash: string;
   readonly blueprintHash: string;
   readonly tasksHash: string;
+  readonly isMultiMilestoneWeb: boolean;
   readonly waves: readonly TaskWave[];
   readonly tasksById: ReadonlyMap<string, MicroTask>;
   readonly traceabilityMatrix: readonly TraceabilityRow[];
@@ -778,10 +1092,28 @@ function renderTasksMarkdown(params: {
     `| Manifest Hash | \`${params.manifestHash}\` |`,
     `| Blueprint Hash | \`${params.blueprintHash}\` |`,
     `| Tasks Hash | \`${params.tasksHash}\` |`,
-    "",
-    "## Execution Waves",
     ""
   ];
+
+  if (params.isMultiMilestoneWeb) {
+    const allTasks = Array.from(params.tasksById.values());
+    lines.push(
+      "## Vertical-Slice Milestones",
+      "",
+      "| Milestone | Tasks | Waves |",
+      "| --- | --- | --- |"
+    );
+    for (const matcher of WEB_MILESTONE_MATCHERS) {
+      const matched = allTasks.filter(matcher.matches);
+      const taskIdsLabel = matched.map((t) => t.id).join(", ") || "None";
+      const wavesLabel =
+        Array.from(new Set(matched.map((t) => `Wave ${t.wave}`))).join(", ") || "None";
+      lines.push(`| ${matcher.name} | ${taskIdsLabel} | ${wavesLabel} |`);
+    }
+    lines.push("");
+  }
+
+  lines.push("## Execution Waves", "");
 
   for (const wave of params.waves) {
     lines.push(
@@ -845,7 +1177,8 @@ export function compileTaskGraph(input: CompileTaskGraphInput): TaskGraphContrac
     requirementMap.set(req.id, req);
   }
 
-  const rawInputTasks = input.tasks ?? synthesizeTasksFromBlueprint(blueprint);
+  const isMultiMilestoneWeb = isMultiMilestoneWebBuild(project, blueprint);
+  const rawInputTasks = input.tasks ?? synthesizeTasksFromBlueprint(project, blueprint);
   const drafts = normalizeExplicitTasks(rawInputTasks, requirementMap);
 
   const draftById = new Map<string, NormalizedTaskDraft>();
@@ -1018,6 +1351,10 @@ export function compileTaskGraph(input: CompileTaskGraphInput): TaskGraphContrac
     });
   }
 
+  if (isMultiMilestoneWeb) {
+    enforceMultiMilestoneWebDecomposition(compiledTasks, waves);
+  }
+
   const sortedRequirements = [...blueprint.requirements].sort((a, b) =>
     compareUtf16(a.id, b.id)
   );
@@ -1057,6 +1394,7 @@ export function compileTaskGraph(input: CompileTaskGraphInput): TaskGraphContrac
     manifestHash: blueprint.manifestHash,
     blueprintHash: blueprint.blueprintHash,
     tasksHash,
+    isMultiMilestoneWeb,
     waves,
     tasksById,
     traceabilityMatrix

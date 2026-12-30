@@ -25,6 +25,7 @@ import {
   parseGitPorcelainZ,
   verifyBuildConformance
 } from "../src/core/drift-verifier.js";
+import { extractModuleImports } from "../src/core/static-craft-security-gate.js";
 import { compileTaskGraph } from "../src/core/task-graph.js";
 
 const tempDirs: string[] = [];
@@ -1281,5 +1282,735 @@ proptest = "1.5.0"
     expect(mdEscapeReport.reportMarkdown).not.toContain("<script>");
     expect(mdEscapeReport.reportMarkdown).not.toContain("\u202E");
     expect(mdEscapeReport.reportMarkdown).toContain("\\|");
+  });
+});
+
+function buildHighCraftWebBuildProject(): ProjectState {
+  const projectHandle = "22222222-2222-4222-8222-222222222222";
+  const manifestHash = "b".repeat(64);
+
+  const baseState: ProjectState = {
+    schemaVersion: 1,
+    projectHandle,
+    currentPhase: "INTERROGATE",
+    createdAt: "2026-12-28T10:00:00.000Z",
+    updatedAt: "2026-12-28T10:05:00.000Z",
+    decode: {
+      goal: "Build a dark-glass Product Stage web showcase with strict OWASP security",
+      domain: "web_app",
+      targetPlatforms: ["web"],
+      stackCandidates: [
+        { ecosystem: "npm", name: "next", version: "15.1.0" },
+        { ecosystem: "npm", name: "react", version: "19.0.0" },
+        { ecosystem: "npm", name: "gsap", version: "3.12.7" },
+        { ecosystem: "npm", name: "lenis", version: "1.1.18" },
+        { ecosystem: "npm", name: "zod", version: "4.6.7" }
+      ],
+      track: "standard"
+    },
+    research: {
+      manifestHash,
+      verifiedAt: "2026-12-28T10:01:00.000Z",
+      adaptersRun: ["deps-dev"],
+      blockingIssues: [],
+      stackEntries: [
+        { ecosystem: "npm", name: "next", resolvedVersion: "15.1.0", license: "MIT", status: "verified" },
+        { ecosystem: "npm", name: "react", resolvedVersion: "19.0.0", license: "MIT", status: "verified" },
+        { ecosystem: "npm", name: "gsap", resolvedVersion: "3.12.7", license: "MIT", status: "verified" },
+        { ecosystem: "npm", name: "lenis", resolvedVersion: "1.1.18", license: "MIT", status: "verified" },
+        { ecosystem: "npm", name: "zod", resolvedVersion: "4.6.7", license: "MIT", status: "verified" }
+      ]
+    },
+    interrogate: {
+      rounds: [
+        {
+          round: 1,
+          questions: ["Visual Archetype?", "Real Content?"],
+          answers: ["product-stage", "Acme Studio — Interactive Systems Showcase — hello@acme.dev"]
+        }
+      ],
+      lockedRequirements: [
+        "[round-1:visual-archetype] product-stage",
+        "[round-1:content-brand-projects-contact] Acme Studio — Interactive Systems Showcase — hello@acme.dev"
+      ],
+      userConfirmed: true,
+      visualArchetype: "product-stage",
+      contentVerified: true,
+      highCraftSecurityDefaultsLocked: true
+    },
+    history: [
+      { from: null, to: "DECODE", timestamp: "2026-12-28T10:00:00.000Z" },
+      { from: "DECODE", to: "RESEARCH", timestamp: "2026-12-28T10:01:00.000Z" },
+      { from: "RESEARCH", to: "INTERROGATE", timestamp: "2026-12-28T10:02:00.000Z" }
+    ]
+  };
+
+  const blueprint = compileBlueprint({
+    project: baseState,
+    mode: "greenfield",
+    now: new Date("2026-12-28T10:03:00.000Z")
+  });
+
+  const blueprintState: ProjectState = {
+    ...baseState,
+    currentPhase: "BLUEPRINT",
+    blueprint,
+    history: [
+      ...baseState.history,
+      { from: "INTERROGATE", to: "BLUEPRINT", timestamp: "2026-12-28T10:03:00.000Z" }
+    ]
+  };
+
+  const allReqIds = blueprint.requirements.map((r) => r.id);
+  const taskGraph = compileTaskGraph({
+    project: blueprintState,
+    now: new Date("2026-12-28T10:04:00.000Z"),
+    tasks: [
+      {
+        id: "TASK-001",
+        title: "Milestone 1: Design System Tokens & Root Layout",
+        description: "Configure design tokens, tsconfig aliases, and Next.js root layout.",
+        stage: "setup",
+        requirementIds: allReqIds,
+        dependsOn: [],
+        fileWhitelist: [
+          "package.json",
+          "tsconfig.json",
+          "src/app/layout.tsx",
+          "src/styles/tokens.css"
+        ],
+        verificationGates: ["Typecheck and token styles build cleanly"]
+      },
+      {
+        id: "TASK-002",
+        title: "Milestone 1: Bespoke public/ Visual Assets",
+        description: "Create non-empty SVG and Lottie JSON visual assets under public/.",
+        stage: "foundational",
+        requirementIds: ["REQ-004"],
+        dependsOn: ["TASK-001"],
+        fileWhitelist: ["public/svg/brand-mark.svg", "public/lottie/stage-telemetry.json"],
+        verificationGates: ["Verify public/ assets are non-empty and valid"]
+      },
+      {
+        id: "TASK-003",
+        title: "Milestone 2: Pinned Hero Stage Choreography",
+        description: "Implement GSAP + Lenis hero choreography with reduced-motion support.",
+        stage: "implementation",
+        requirementIds: ["REQ-004", "REQ-006"],
+        dependsOn: ["TASK-002"],
+        fileWhitelist: [
+          "src/components/hero/HeroStage.tsx",
+          "src/lib/motion/choreography.ts",
+          "src/app/page.tsx"
+        ],
+        verificationGates: ["Verify hero choreography and interactive chapter toggle"]
+      },
+      {
+        id: "TASK-004",
+        title: "Milestone 3: Deep Case-Study & Interactive Views",
+        description: "Implement interactive showcase views and verified showcase content.",
+        stage: "implementation",
+        requirementIds: ["REQ-001", "REQ-007"],
+        dependsOn: ["TASK-003"],
+        fileWhitelist: [
+          "src/components/views/CaseStudyView.tsx",
+          "src/data/showcase-content.ts"
+        ],
+        verificationGates: ["Verify case-study view interactivity and form submission"]
+      },
+      {
+        id: "TASK-005",
+        title: "Milestone 4: OWASP Security Hardening & API Validation",
+        description: "Enforce CSP, X-Content-Type-Options, Referrer-Policy, and Zod API validation.",
+        stage: "verification",
+        requirementIds: ["REQ-002", "REQ-003", "REQ-005"],
+        dependsOn: ["TASK-004"],
+        fileWhitelist: [
+          "src/lib/security/headers.ts",
+          "src/lib/security/validation.ts",
+          "src/app/api/contact/route.ts"
+        ],
+        verificationGates: ["Verify security headers and Zod validation pass"]
+      }
+    ]
+  });
+
+  return {
+    ...blueprintState,
+    currentPhase: "BUILD",
+    taskGraph,
+    build: {
+      completedTaskIds: [],
+      auditPassed: false
+    },
+    history: [
+      ...blueprintState.history,
+      { from: "BLUEPRINT", to: "BUILD", timestamp: "2026-12-28T10:04:00.000Z" }
+    ]
+  };
+}
+
+describe("static import-graph, asset & OWASP security conformance gate (Part 2)", () => {
+  it("parses ESM/TS/CJS import specifiers deterministically while excluding comments and type-only imports", () => {
+    const sample = [
+      '// import dead from "dead-comment-pkg";',
+      '/* require("also-in-comment"); */',
+      'import type { ZodSchema } from "zod";',
+      'import { type Foo, type Bar } from "type-only-pkg";',
+      'import gsap from "gsap";',
+      'import {',
+      '  ScrollTrigger,',
+      '  type FlipVars',
+      '} from "gsap/ScrollTrigger";',
+      'import "lenis/dist/lenis.css";',
+      'const lazy = () => import("motion/react");',
+      'const cjs = require("lottie-web");',
+      'export type { Thing } from "export-type-only";',
+      'export { helper } from "./local/helper";'
+    ].join("\n");
+
+    const parsed = extractModuleImports(sample);
+    const runtimeSpecs = parsed.filter((s) => !s.isTypeOnly).map((s) => s.specifier);
+    const typeOnlySpecs = parsed.filter((s) => s.isTypeOnly).map((s) => s.specifier);
+
+    expect(runtimeSpecs).toEqual([
+      "gsap",
+      "gsap/ScrollTrigger",
+      "lenis/dist/lenis.css",
+      "motion/react",
+      "lottie-web",
+      "./local/helper"
+    ]);
+    expect(typeOnlySpecs).toEqual(["zod", "type-only-pkg", "export-type-only"]);
+  });
+
+  it("rejects AI-slop project (dead deps, empty public/, particle canvas, static UI, OWASP gaps) with exact file:line fixDirectives", async () => {
+    const ws = makeTempDir("use-slop-web-");
+    mkdirSync(path.join(ws, "public"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "app", "api", "contact"), { recursive: true });
+
+    writeFileSync(
+      path.join(ws, "package.json"),
+      JSON.stringify(
+        {
+          name: "ai-slop-web",
+          dependencies: {
+            next: "^15.1.0",
+            react: "^19.0.0",
+            gsap: "^3.12.7",
+            lenis: "^1.1.18",
+            zod: "^4.6.7"
+          }
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const leakedSecretToken = `sk-live-${"AbCdEfGhIjKlMnOpQrStUvWx"}`;
+    writeFileSync(
+      path.join(ws, ".env.local"),
+      `NEXT_PUBLIC_API_SECRET=${leakedSecretToken}\nVITE_ADMIN_TOKEN=admin123\n`,
+      "utf8"
+    );
+
+    const sloppyPage = [
+      "// Content-Security-Policy X-Content-Type-Options Referrer-Policy (comments must not satisfy headers!)",
+      'import React from "react";',
+      "",
+      "export default function HomePage({ bio }: { bio: string }) {",
+      "  const startParticles = (canvas: HTMLCanvasElement) => {",
+      '    const ctx = canvas.getContext("2d");',
+      "    const tick = () => {",
+      "      if (ctx) {",
+      "        const x = Math.random() * 100;",
+      "        ctx.arc(x, 10, 2, 0, Math.PI * 2);",
+      "      }",
+      "      requestAnimationFrame(tick);",
+      "    };",
+      "    tick();",
+      "  };",
+      "  const runUnsafe = (expr: string) => {",
+      "    const fn = new Function('return ' + expr);",
+      "    return eval(String(fn()));",
+      "  };",
+      "  const inject = (el: HTMLElement, html: string) => {",
+      "    el.innerHTML = html;",
+      "  };",
+      "  return (",
+      "    <main>",
+      "      <canvas ref={(el) => { if (el) startParticles(el); }} />",
+      "      <div dangerouslySetInnerHTML={{ __html: bio }} />",
+      '      <a href="https://external.example.com" target="_blank">External Link</a>',
+      "      <span>{String(Boolean(runUnsafe) && Boolean(inject))}</span>",
+      "    </main>",
+      "  );",
+      "}"
+    ].join("\n");
+    writeFileSync(path.join(ws, "src", "app", "page.tsx"), sloppyPage, "utf8");
+
+    const unsafeApiRoute = [
+      "export async function POST(req: Request) {",
+      "  const body = await req.json();",
+      "  return new Response(JSON.stringify({ received: body }), {",
+      "    headers: {",
+      '      "Access-Control-Allow-Origin": "*",',
+      '      "Access-Control-Allow-Credentials": "true"',
+      "    }",
+      "  });",
+      "}"
+    ].join("\n");
+    writeFileSync(
+      path.join(ws, "src", "app", "api", "contact", "route.ts"),
+      unsafeApiRoute,
+      "utf8"
+    );
+
+    const project = buildHighCraftWebBuildProject();
+    const report = await verifyBuildConformance({
+      project,
+      workspaceRoot: ws,
+      changedFiles: ["package.json", "src/app/page.tsx", "src/app/api/contact/route.ts"]
+    });
+
+    expect(isDriftReportContractV1(report)).toBe(true);
+    expect(report.verdict).toBe("FAIL");
+    expect(report.summary.craftIssueCount).toBeGreaterThanOrEqual(5);
+    expect(report.summary.securityIssueCount).toBeGreaterThanOrEqual(8);
+    expect(report.fixDirectives.length).toBeGreaterThanOrEqual(10);
+
+    // 1. Dead dependencies in package.json with line numbers
+    expect(
+      report.findings.some(
+        (f) => f.code === "DEAD_DEPENDENCY_UNIMPORTED" && f.detail.includes('"gsap"')
+      )
+    ).toBe(true);
+    expect(
+      report.findings.some(
+        (f) => f.code === "DEAD_DEPENDENCY_UNIMPORTED" && f.detail.includes('"lenis"')
+      )
+    ).toBe(true);
+    expect(
+      report.findings.some(
+        (f) => f.code === "DEAD_DEPENDENCY_UNIMPORTED" && f.detail.includes('"zod"')
+      )
+    ).toBe(true);
+    expect(report.fixDirectives.some((d) => /^package\.json:\d+ \[DEAD_DEPENDENCY_UNIMPORTED\]/.test(d))).toBe(
+      true
+    );
+
+    // 2. Empty public/
+    expect(report.findings.some((f) => f.code === "MISSING_VISUAL_ASSETS")).toBe(true);
+    expect(report.fixDirectives.some((d) => d.includes("[MISSING_VISUAL_ASSETS]"))).toBe(true);
+
+    // 3. Shallow single-file stub / missing milestone tasks
+    expect(report.findings.some((f) => f.code === "SHALLOW_MILESTONE_STUB")).toBe(true);
+    expect(report.fixDirectives.some((d) => d.includes("[SHALLOW_MILESTONE_STUB]"))).toBe(true);
+
+    // 4. Particle canvas & static UI
+    expect(
+      report.findings.some(
+        (f) => f.code === "ANTI_SLOP_PARTICLE_CANVAS" && f.path === "src/app/page.tsx"
+      )
+    ).toBe(true);
+    expect(
+      report.fixDirectives.some((d) =>
+        /^src\/app\/page\.tsx:12 \[ANTI_SLOP_PARTICLE_CANVAS\]/.test(d)
+      )
+    ).toBe(true);
+    expect(report.findings.some((f) => f.code === "ANTI_SLOP_STATIC_UI")).toBe(true);
+
+    // 5. OWASP violations with exact file:line directives and zero raw secret echo
+    const directivesJoined = report.fixDirectives.join("\n");
+    expect(directivesJoined).toContain("src/app/page.tsx:26 [OWASP_SECURITY_VIOLATION]"); // dangerouslySetInnerHTML
+    expect(directivesJoined).toContain("src/app/page.tsx:21 [OWASP_SECURITY_VIOLATION]"); // innerHTML =
+    expect(directivesJoined).toContain("src/app/page.tsx:17 [OWASP_SECURITY_VIOLATION]"); // new Function(
+    expect(directivesJoined).toContain("src/app/page.tsx:18 [OWASP_SECURITY_VIOLATION]"); // eval(
+    expect(directivesJoined).toContain("src/app/page.tsx:27 [OWASP_SECURITY_VIOLATION]"); // target="_blank"
+    expect(directivesJoined).toContain("src/app/api/contact/route.ts:5 [OWASP_SECURITY_VIOLATION]"); // CORS * + credentials
+    expect(directivesJoined).toContain("src/app/api/contact/route.ts:1 [OWASP_SECURITY_VIOLATION]"); // missing schema validation
+    expect(directivesJoined).toContain(".env.local:1 [OWASP_SECURITY_VIOLATION]");
+    expect(directivesJoined).toContain("Content-Security-Policy");
+    expect(directivesJoined).toContain("X-Content-Type-Options");
+    expect(directivesJoined).toContain("Referrer-Policy");
+
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain(leakedSecretToken);
+  });
+
+  it("passes a properly wired craft + OWASP security project with import-graph reachability and zero findings", async () => {
+    const ws = makeTempDir("use-clean-web-");
+    mkdirSync(path.join(ws, "public", "svg"), { recursive: true });
+    mkdirSync(path.join(ws, "public", "lottie"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "app", "api", "contact"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "styles"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "lib", "motion"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "lib", "security"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "components", "hero"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "components", "views"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "data"), { recursive: true });
+
+    writeFileSync(
+      path.join(ws, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          paths: { "@/*": ["./src/*"] }
+        }
+      }),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "package.json"),
+      JSON.stringify(
+        {
+          name: "craft-web-app",
+          dependencies: {
+            next: "^15.1.0",
+            react: "^19.0.0",
+            gsap: "^3.12.7",
+            lenis: "^1.1.18",
+            zod: "^4.6.7"
+          }
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    // Real non-empty visual assets
+    writeFileSync(
+      path.join(ws, "public", "svg", "brand-mark.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12"/></svg>\n',
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "public", "lottie", "stage-telemetry.json"),
+      JSON.stringify({ v: "5.9.0", fr: 60, ip: 0, op: 60, w: 200, h: 200, layers: [] }),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "styles", "tokens.css"),
+      [
+        ":root {",
+        "  --surface-obsidian: #090b10;",
+        "  --border-hairline: rgba(255, 255, 255, 0.12);",
+        "  --text-primary: #f8fafc;",
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "lib", "motion", "choreography.ts"),
+      [
+        'import gsap from "gsap";',
+        'import Lenis from "lenis";',
+        "",
+        "export function initStageMotion(root: HTMLElement): () => void {",
+        "  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;",
+        "  if (reduced) return () => undefined;",
+        "  const lenis = new Lenis({ duration: 1.1 });",
+        "  const ctx = gsap.context(() => {",
+        "    gsap.from(root, { opacity: 0, y: 18, duration: 0.6 });",
+        "  }, root);",
+        "  return () => { ctx.revert(); lenis.destroy(); };",
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "components", "hero", "HeroStage.tsx"),
+      [
+        'import React, { useEffect, useRef, useState } from "react";',
+        'import { initStageMotion } from "@/lib/motion/choreography";',
+        "",
+        "export function HeroStage() {",
+        "  const stageRef = useRef<HTMLDivElement | null>(null);",
+        "  const [chapter, setChapter] = useState<number>(0);",
+        "  useEffect(() => {",
+        "    if (!stageRef.current) return undefined;",
+        "    return initStageMotion(stageRef.current);",
+        "  }, []);",
+        "  return (",
+        "    <section ref={stageRef}>",
+        "      <button type=\"button\" onClick={() => setChapter((c) => (c + 1) % 3)}>",
+        "        Chapter {chapter + 1}",
+        "      </button>",
+        '      <a href="https://acme.dev" target="_blank" rel="noopener noreferrer">Docs</a>',
+        "    </section>",
+        "  );",
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "data", "showcase-content.ts"),
+      [
+        "export interface CaseStudyItem {",
+        "  readonly id: string;",
+        "  readonly title: string;",
+        "  readonly summary: string;",
+        "}",
+        "export const SHOWCASE_ITEMS: readonly CaseStudyItem[] = [",
+        '  { id: "telemetry", title: "Telemetry Stage", summary: "Deterministic verification." }',
+        "];"
+      ].join("\n"),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "lib", "security", "headers.ts"),
+      [
+        "export const SECURITY_HEADERS: Record<string, string> = {",
+        '  "Content-Security-Policy": "default-src \'self\'; script-src \'self\'; object-src \'none\';",',
+        '  "X-Content-Type-Options": "nosniff",',
+        '  "Referrer-Policy": "strict-origin-when-cross-origin"',
+        "};"
+      ].join("\n"),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "lib", "security", "validation.ts"),
+      [
+        'import { z } from "zod";',
+        "",
+        "export const InquirySchema = z.object({",
+        "  email: z.string().email(),",
+        "  message: z.string().min(10).max(1000)",
+        "});",
+        "export function validateInquiry(payload: unknown) {",
+        "  return InquirySchema.safeParse(payload);",
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "components", "views", "CaseStudyView.tsx"),
+      [
+        'import React, { useState } from "react";',
+        'import { SHOWCASE_ITEMS } from "@/data/showcase-content";',
+        'import { validateInquiry } from "@/lib/security/validation";',
+        "",
+        "export function CaseStudyView() {",
+        '  const [email, setEmail] = useState("");',
+        '  const [status, setStatus] = useState("idle");',
+        "  const onSubmit = (e: React.FormEvent) => {",
+        "    e.preventDefault();",
+        '    const check = validateInquiry({ email, message: "Hello Acme Studio" });',
+        '    setStatus(check.success ? "ok" : "invalid");',
+        "  };",
+        "  return (",
+        "    <section>",
+        "      <ul>{SHOWCASE_ITEMS.map((item) => <li key={item.id}>{item.title}</li>)}</ul>",
+        "      <form onSubmit={onSubmit}>",
+        '        <input value={email} onChange={(ev) => setEmail(ev.target.value)} />',
+        '        <button type="submit">{status}</button>',
+        "      </form>",
+        "    </section>",
+        "  );",
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "app", "layout.tsx"),
+      [
+        'import React from "react";',
+        'import "../styles/tokens.css";',
+        "",
+        "export default function RootLayout({ children }: { children: React.ReactNode }) {",
+        "  return (<html lang=\"en\"><body>{children}</body></html>);",
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "app", "page.tsx"),
+      [
+        'import React from "react";',
+        'import { HeroStage } from "@/components/hero/HeroStage";',
+        'import { CaseStudyView } from "@/components/views/CaseStudyView";',
+        "",
+        "export default function HomePage() {",
+        "  return (<main><HeroStage /><CaseStudyView /></main>);",
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+
+    writeFileSync(
+      path.join(ws, "src", "app", "api", "contact", "route.ts"),
+      [
+        'import { SECURITY_HEADERS } from "@/lib/security/headers";',
+        'import { validateInquiry } from "@/lib/security/validation";',
+        "",
+        "export async function POST(req: Request) {",
+        "  const payload: unknown = await req.json();",
+        "  const parsed = validateInquiry(payload);",
+        "  if (!parsed.success) {",
+        "    return new Response(JSON.stringify({ error: 'invalid' }), { status: 400, headers: SECURITY_HEADERS });",
+        "  }",
+        "  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: SECURITY_HEADERS });",
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+
+    const project = buildHighCraftWebBuildProject();
+    const report = await verifyBuildConformance({
+      project,
+      workspaceRoot: ws,
+      changedFiles: [
+        "package.json",
+        "src/app/layout.tsx",
+        "src/app/page.tsx",
+        "src/styles/tokens.css",
+        "src/lib/motion/choreography.ts",
+        "src/components/hero/HeroStage.tsx",
+        "src/components/views/CaseStudyView.tsx",
+        "src/data/showcase-content.ts",
+        "src/lib/security/headers.ts",
+        "src/lib/security/validation.ts",
+        "src/app/api/contact/route.ts"
+      ]
+    });
+
+    expect(isDriftReportContractV1(report)).toBe(true);
+    expect(report.findings).toEqual([]);
+    expect(report.fixDirectives).toEqual([]);
+    expect(report.summary.craftIssueCount).toBe(0);
+    expect(report.summary.securityIssueCount).toBe(0);
+    expect(report.verdict).toBe("PASS");
+  });
+
+  it("rejects type-only imports, unreachable orphan imports, and allows DOMPurify-guarded dangerouslySetInnerHTML", async () => {
+    const ws = makeTempDir("use-import-edge-");
+    mkdirSync(path.join(ws, "public", "svg"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "app"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "styles"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "lib", "motion"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "lib", "security"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "components", "hero"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "components", "views"), { recursive: true });
+    mkdirSync(path.join(ws, "src", "data"), { recursive: true });
+
+    writeFileSync(
+      path.join(ws, "package.json"),
+      JSON.stringify({
+        name: "edge-app",
+        dependencies: {
+          next: "^15.1.0",
+          react: "^19.0.0",
+          gsap: "^3.12.7",
+          lenis: "^1.1.18",
+          zod: "^4.6.7"
+        }
+      }),
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "public", "svg", "mark.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg"><circle cx="10" cy="10" r="5"/></svg>\n',
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "src", "styles", "tokens.css"),
+      ":root {\n  --bg: #000;\n  --fg: #fff;\n}\n",
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "src", "app", "layout.tsx"),
+      'import React from "react";\nimport "../styles/tokens.css";\nexport default function L({ children }: { children: React.ReactNode }) { return <html><body>{children}</body></html>; }\n',
+      "utf8"
+    );
+    // gsap imported ONLY in orphan.ts (not reachable from layout.tsx / page.tsx)
+    writeFileSync(
+      path.join(ws, "src", "orphan.ts"),
+      'import gsap from "gsap";\nexport const dead = gsap;\n',
+      "utf8"
+    );
+    // zod imported ONLY as type-only import
+    writeFileSync(
+      path.join(ws, "src", "lib", "security", "validation.ts"),
+      'import type { z } from "zod";\nexport type AnyZ = z.ZodTypeAny;\nexport const noop = true;\n',
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "src", "lib", "security", "headers.ts"),
+      'export const HEADERS = {\n  "Content-Security-Policy": "default-src \'self\'",\n  "X-Content-Type-Options": "nosniff",\n  "Referrer-Policy": "no-referrer"\n};\n',
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "src", "lib", "motion", "choreography.ts"),
+      'import Lenis from "lenis";\nexport function boot() {\n  return new Lenis();\n}\n',
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "src", "components", "hero", "HeroStage.tsx"),
+      [
+        'import React, { useState } from "react";',
+        'import { boot } from "../../lib/motion/choreography";',
+        'import DOMPurify from "dompurify";',
+        "export function HeroStage({ html }: { html: string }) {",
+        "  const [open, setOpen] = useState(false);",
+        "  return (",
+        "    <div>",
+        '      <button type="button" onClick={() => { boot(); setOpen(!open); }}>Toggle</button>',
+        "      <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html) }} />",
+        "    </div>",
+        "  );",
+        "}"
+      ].join("\n"),
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "src", "data", "showcase-content.ts"),
+      'export const ITEMS = [\n  { id: "a", title: "A" },\n  { id: "b", title: "B" }\n];\n',
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "src", "components", "views", "CaseStudyView.tsx"),
+      'import React from "react";\nimport { ITEMS } from "../../data/showcase-content";\nexport function CaseStudyView() { return <ul>{ITEMS.map((i) => <li key={i.id}>{i.title}</li>)}</ul>; }\n',
+      "utf8"
+    );
+    writeFileSync(
+      path.join(ws, "src", "app", "page.tsx"),
+      'import React from "react";\nimport { HeroStage } from "../components/hero/HeroStage";\nimport { CaseStudyView } from "../components/views/CaseStudyView";\nexport default function Page() { return <main><HeroStage html="" /><CaseStudyView /></main>; }\n',
+      "utf8"
+    );
+
+    const project = buildHighCraftWebBuildProject();
+    const report = await verifyBuildConformance({
+      project,
+      workspaceRoot: ws
+    });
+
+    expect(report.verdict).toBe("FAIL");
+    expect(
+      report.findings.some(
+        (f) => f.code === "DEAD_DEPENDENCY_UNIMPORTED" && f.detail.includes('"gsap"') && f.detail.includes("orphan")
+      )
+    ).toBe(true);
+    expect(
+      report.findings.some(
+        (f) => f.code === "DEAD_DEPENDENCY_UNIMPORTED" && f.detail.includes('"zod"') && f.detail.includes("type-only")
+      )
+    ).toBe(true);
+    expect(
+      report.findings.some(
+        (f) => f.code === "OWASP_SECURITY_VIOLATION" && f.detail.includes("dangerouslySetInnerHTML")
+      )
+    ).toBe(false);
   });
 });

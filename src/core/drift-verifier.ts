@@ -9,6 +9,7 @@ import {
   MAX_DRIFT_FINDINGS,
   isBlueprintContractV1,
   isTaskGraphContractV1,
+  type BlueprintContract,
   type BlueprintStackEntry,
   type DriftDetectionMode,
   type DriftFinding,
@@ -21,6 +22,7 @@ import {
   type ProjectState
 } from "./contracts.js";
 import { sanitizeExternalText, stripFilesystemPaths } from "./sanitize.js";
+import { runStaticCraftAndSecurityGate } from "./static-craft-security-gate.js";
 import { TaskGraphError, normalizeRepoRelativePath } from "./task-graph.js";
 import {
   WorkspaceError,
@@ -1437,6 +1439,7 @@ function renderDriftReportMarkdown(params: {
   readonly verifiedAt: string;
   readonly summary: DriftSummary;
   readonly findings: readonly DriftFinding[];
+  readonly fixDirectives: readonly string[];
 }): string {
   const lines: string[] = [
     "# Build Drift & Conformance Report",
@@ -1464,6 +1467,8 @@ function renderDriftReportMarkdown(params: {
     `| Sensitive Config Drift | ${params.summary.sensitiveConfigCount} |`,
     `| Stack & Dependency Drift | ${params.summary.stackDriftCount} |`,
     `| Hygiene & Secret Issues | ${params.summary.hygieneIssueCount} |`,
+    `| Craft & Asset Issues | ${params.summary.craftIssueCount} |`,
+    `| OWASP Security Issues | ${params.summary.securityIssueCount} |`,
     `| Critical | ${params.summary.criticalCount} |`,
     `| High | ${params.summary.highCount} |`,
     `| Medium | ${params.summary.mediumCount} |`,
@@ -1486,6 +1491,13 @@ function renderDriftReportMarkdown(params: {
     }
   }
 
+  if (params.fixDirectives.length > 0) {
+    lines.push("", "## Actionable Fix Directives", "");
+    for (const directive of params.fixDirectives) {
+      lines.push(`- ${sanitizeMarkdownText(directive, 400)}`);
+    }
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -1494,6 +1506,7 @@ function assertValidBuildPreconditions(project: ProjectState): {
   readonly blueprintHash: string;
   readonly tasksHash: string;
   readonly mode: "greenfield" | "brownfield";
+  readonly blueprint: BlueprintContract;
   readonly stackLock: readonly BlueprintStackEntry[];
   readonly tasks: readonly MicroTask[];
 } {
@@ -1565,6 +1578,7 @@ function assertValidBuildPreconditions(project: ProjectState): {
     blueprintHash: project.blueprint.blueprintHash,
     tasksHash: project.taskGraph.tasksHash,
     mode: project.blueprint.mode,
+    blueprint: project.blueprint,
     stackLock: project.blueprint.stackLock,
     tasks: project.taskGraph.tasks
   };
@@ -1635,22 +1649,30 @@ export async function verifyBuildConformance(
     );
   }
 
-  const rawFindings: Array<Omit<DriftFinding, "id">> = [];
+  type RawDriftFinding = Omit<DriftFinding, "id"> & { readonly fixDirective?: string | undefined };
+  const rawFindings: RawDriftFinding[] = [];
   const symlinkEscapePaths = new Set<string>();
   const checkedPathSet = new Set<string>();
   const addCheckedPath = (relPath: string): void => {
     checkedPathSet.add(relPath.normalize("NFC").toLowerCase());
   };
 
-  const pushFinding = (finding: Omit<DriftFinding, "id">): void => {
+  const pushFinding = (finding: RawDriftFinding): void => {
     const cleanPath =
       finding.path !== undefined ? sanitizeExternalText(finding.path, 240) : undefined;
+    const cleanDirective =
+      finding.fixDirective !== undefined
+        ? sanitizeExternalText(finding.fixDirective, 400)
+        : undefined;
     rawFindings.push({
       severity: finding.severity,
       code: finding.code,
       ...(cleanPath !== undefined && cleanPath.length > 0 ? { path: cleanPath } : {}),
       detail: sanitizeExternalText(finding.detail, 500),
-      remediation: sanitizeExternalText(finding.remediation, 400)
+      remediation: sanitizeExternalText(finding.remediation, 400),
+      ...(cleanDirective !== undefined && cleanDirective.length > 0
+        ? { fixDirective: cleanDirective }
+        : {})
     });
   };
 
@@ -2010,6 +2032,38 @@ export async function verifyBuildConformance(
       hygieneScanned += 1;
       scanTextFileHygiene(relPath, content, pushFinding);
     }
+
+    const craftSecurityResult = runStaticCraftAndSecurityGate({
+      project: input.project,
+      blueprint: locked.blueprint,
+      tasks: locked.tasks,
+      selectedTask,
+      canonicalRoot,
+      changedFiles: normalizedChangedFiles,
+      fsHooks: input.fsHooks
+    });
+
+    for (const scannedPath of craftSecurityResult.checkedPaths) {
+      addCheckedPath(scannedPath);
+    }
+
+    for (const finding of craftSecurityResult.findings) {
+      if (finding.code === "SYMLINK_ESCAPE_DETECTED" && finding.path !== undefined) {
+        const lowerPath = finding.path.normalize("NFC").toLowerCase();
+        if (symlinkEscapePaths.has(lowerPath)) {
+          continue;
+        }
+        symlinkEscapePaths.add(lowerPath);
+      }
+      pushFinding({
+        severity: finding.severity,
+        code: finding.code,
+        ...(finding.path !== undefined ? { path: finding.path } : {}),
+        detail: finding.detail,
+        remediation: finding.remediation,
+        fixDirective: finding.fixDirective
+      });
+    }
   }
 
   rawFindings.sort((a, b) => {
@@ -2047,6 +2101,22 @@ export async function verifyBuildConformance(
     remediation: item.remediation
   }));
 
+  const fixDirectiveSeen = new Set<string>();
+  const fixDirectives: string[] = [];
+  for (const item of cappedRaw) {
+    if (item.severity === "INFO") {
+      continue;
+    }
+    const rawDirective =
+      item.fixDirective ??
+      `${item.path !== undefined ? `${item.path} ` : ""}[${item.code}] ${item.remediation}`;
+    const cleanDirective = sanitizeExternalText(rawDirective, 400);
+    if (cleanDirective.length > 0 && !fixDirectiveSeen.has(cleanDirective)) {
+      fixDirectiveSeen.add(cleanDirective);
+      fixDirectives.push(cleanDirective);
+    }
+  }
+
   const countCode = (code: DriftFindingCode): number =>
     findings.filter((f) => f.code === code).length;
   const countSeverity = (sev: DriftSeverity): number =>
@@ -2061,6 +2131,13 @@ export async function verifyBuildConformance(
       countCode("UNVERIFIED_DEPENDENCY_ADDED") + countCode("LOCKED_VERSION_MISMATCH"),
     hygieneIssueCount:
       countCode("SHORTCUT_MARKER_DETECTED") + countCode("CREDENTIAL_LEAK_RISK"),
+    craftIssueCount:
+      countCode("DEAD_DEPENDENCY_UNIMPORTED") +
+      countCode("MISSING_VISUAL_ASSETS") +
+      countCode("SHALLOW_MILESTONE_STUB") +
+      countCode("ANTI_SLOP_PARTICLE_CANVAS") +
+      countCode("ANTI_SLOP_STATIC_UI"),
+    securityIssueCount: countCode("OWASP_SECURITY_VIOLATION"),
     criticalCount: countSeverity("CRITICAL"),
     highCount: countSeverity("HIGH"),
     mediumCount: countSeverity("MEDIUM"),
@@ -2086,7 +2163,8 @@ export async function verifyBuildConformance(
     tasksHash: locked.tasksHash,
     workspaceHash,
     summary,
-    findings
+    findings,
+    fixDirectives
   });
 
   const verifiedAt = (input.now ?? new Date()).toISOString();
@@ -2102,7 +2180,8 @@ export async function verifyBuildConformance(
     reportHash,
     verifiedAt,
     summary,
-    findings
+    findings,
+    fixDirectives
   });
 
   return DriftReportContractSchema.parse({
@@ -2119,6 +2198,7 @@ export async function verifyBuildConformance(
     verifiedAt,
     summary,
     findings,
+    fixDirectives,
     reportMarkdown
   });
 }

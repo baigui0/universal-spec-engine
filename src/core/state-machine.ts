@@ -24,6 +24,7 @@ import {
   type ProjectTrack
 } from "./contracts.js";
 import { sanitizeExternalText } from "./sanitize.js";
+import { hasUiContentOrExplicitPlaceholder, isWebUiProject } from "./web-craft.js";
 
 export type StateMachineErrorCode =
   | "INVALID_HANDLE"
@@ -447,6 +448,16 @@ export function evaluateBlueprintGateReasons(state: ProjectState): string[] {
     const requiredCount = getRequiredInterrogationRounds(track).length;
     reasons.push(
       `${requiredCount === 1 ? "Interrogation round 1" : "All 3 interrogation rounds"} must be completed before BLUEPRINT (missing round(s): ${missingRounds.join(", ")}).`
+    );
+  }
+
+  if (
+    state.interrogate !== undefined &&
+    isWebUiProject(state) &&
+    !hasUiContentOrExplicitPlaceholder(state)
+  ) {
+    reasons.push(
+      "UI/showcase project requires real user content (name, projects, contact destination) or explicit usePlaceholderCopy: true before unlocking compile_blueprint."
     );
   }
 

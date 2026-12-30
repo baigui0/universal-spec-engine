@@ -1051,4 +1051,183 @@ describe("compileTaskGraph (Phase 4B Executable Micro-Task DAG Compiler)", () =>
     expect(mixedCycleErr.message).toContain("TASK-003");
     expect(mixedCycleErr.message).toContain("TASK-004");
   });
+
+  it("enforces 4 decomposed vertical-slice milestones for standard/high-craft web builds and rejects shallow stubs", () => {
+    const baseWebProject: ProjectState = {
+      schemaVersion: 1,
+      projectHandle: VALID_HANDLE,
+      currentPhase: "INTERROGATE",
+      createdAt: "2026-12-27T10:00:00.000Z",
+      updatedAt: "2026-12-27T10:05:00.000Z",
+      decode: {
+        goal: "Build a high-craft Product Stage showcase web app",
+        domain: "web_app",
+        targetPlatforms: ["web"],
+        stackCandidates: [{ ecosystem: "npm", name: "next", version: "15.1.0" }],
+        track: "standard"
+      },
+      research: {
+        manifestHash: VALID_MANIFEST_HASH,
+        verifiedAt: "2026-12-27T10:01:00.000Z",
+        adaptersRun: ["deps-dev", "osv-dev"],
+        blockingIssues: []
+      },
+      interrogate: {
+        rounds: [
+          { round: 1, questions: ["Archetype?"], answers: ["product-stage"] },
+          { round: 2, questions: ["Motion?"], answers: ["cinematic-pinned-chapters"] },
+          { round: 3, questions: ["Checks?"], answers: ["true"] }
+        ],
+        lockedRequirements: [
+          "[round-1:visual-archetype] product-stage",
+          "[round-1:use-placeholder-copy] true"
+        ],
+        userConfirmed: true,
+        visualArchetype: "product-stage",
+        usePlaceholderCopy: true,
+        highCraftSecurityDefaultsLocked: true
+      },
+      history: []
+    };
+
+    const webBlueprint = compileBlueprint({ project: baseWebProject });
+    const webProject: ProjectState = {
+      ...baseWebProject,
+      currentPhase: "BLUEPRINT",
+      blueprint: webBlueprint
+    };
+
+    // 1. Auto-synthesis produces >= 4 waves & 4 decomposed vertical-slice milestones in TASKS.md
+    const synthesizedGraph = compileTaskGraph({ project: webProject });
+    expect(synthesizedGraph.waves.length).toBeGreaterThanOrEqual(4);
+    expect(synthesizedGraph.tasks.length).toBeGreaterThanOrEqual(6);
+    expect(synthesizedGraph.tasksMarkdown).toContain("## Vertical-Slice Milestones");
+    expect(synthesizedGraph.tasksMarkdown).toContain("Milestone 1 (Design System & public/ Assets)");
+    expect(synthesizedGraph.tasksMarkdown).toContain(
+      "Milestone 2 (Pinned/Interactive Hero Choreography)"
+    );
+    expect(synthesizedGraph.tasksMarkdown).toContain(
+      "Milestone 3 (Deep Case-Study / Interactive Views)"
+    );
+    expect(synthesizedGraph.tasksMarkdown).toContain("Milestone 4 (Security Hardening & Tests)");
+
+    // 2. Rejects shallow single-pass stub (SHALLOW_BUILD_REJECTED)
+    const allReqIds = webBlueprint.requirements.map((r) => r.id);
+    expectTaskGraphError(
+      () =>
+        compileTaskGraph({
+          project: webProject,
+          tasks: [
+            {
+              id: "TASK-001",
+              title: "Build entire website in one pass",
+              description: "Create design system, hero, case-study, and security tests.",
+              stage: "implementation",
+              requirementIds: allReqIds,
+              fileWhitelist: ["src/app/page.tsx"],
+              verificationGates: ["npm run build passes"]
+            }
+          ]
+        }),
+      "SHALLOW_BUILD_REJECTED"
+    );
+
+    // 3. Rejects 4 tasks collapsed into only 2 waves (missing sequential milestone waves)
+    expectTaskGraphError(
+      () =>
+        compileTaskGraph({
+          project: webProject,
+          tasks: [
+            {
+              id: "TASK-001",
+              title: "Design System & public/ Assets",
+              description: "Tokens and SVG assets.",
+              stage: "setup",
+              requirementIds: [allReqIds[0] ?? "REQ-001"],
+              fileWhitelist: ["src/styles/tokens.css"],
+              verificationGates: ["npm run typecheck passes"]
+            },
+            {
+              id: "TASK-002",
+              title: "Hero Choreography",
+              description: "Pinned hero stage.",
+              stage: "implementation",
+              dependsOn: ["TASK-001"],
+              requirementIds: [allReqIds[1] ?? "REQ-001"],
+              fileWhitelist: ["src/hero.tsx"],
+              verificationGates: ["Hero test passes"]
+            },
+            {
+              id: "TASK-003",
+              title: "Deep Case-Study Views",
+              description: "Case-study view.",
+              stage: "implementation",
+              dependsOn: ["TASK-001"],
+              requirementIds: [allReqIds[2] ?? "REQ-001"],
+              fileWhitelist: ["src/case-study.tsx"],
+              verificationGates: ["Case study test passes"]
+            },
+            {
+              id: "TASK-004",
+              title: "Security Hardening & Tests",
+              description: "OWASP headers and tests.",
+              stage: "verification",
+              dependsOn: ["TASK-001"],
+              requirementIds: allReqIds,
+              fileWhitelist: ["tests/security.test.ts"],
+              verificationGates: ["Security tests pass"]
+            }
+          ]
+        }),
+      "SHALLOW_BUILD_REJECTED"
+    );
+
+    // 4. Accepts properly decomposed 4-milestone explicit task graph across 4 sequential waves
+    const validDecomposed = compileTaskGraph({
+      project: webProject,
+      tasks: [
+        {
+          id: "TASK-001",
+          title: "Design System & public/ Assets",
+          description: "Tokens, layout shell, and public/ SVG assets.",
+          stage: "setup",
+          requirementIds: [allReqIds[0] ?? "REQ-001"],
+          fileWhitelist: ["src/styles/tokens.css", "public/svg/brand.svg"],
+          verificationGates: ["npm run typecheck passes"]
+        },
+        {
+          id: "TASK-002",
+          title: "Pinned Hero Choreography",
+          description: "GSAP and Lenis hero stage motion.",
+          stage: "implementation",
+          dependsOn: ["TASK-001"],
+          requirementIds: [allReqIds[1] ?? "REQ-001"],
+          fileWhitelist: ["src/components/HeroStage.tsx"],
+          verificationGates: ["Hero choreography test passes"]
+        },
+        {
+          id: "TASK-003",
+          title: "Deep Case-Study Interactive Views",
+          description: "Interactive case-study detail pages.",
+          stage: "implementation",
+          dependsOn: ["TASK-002"],
+          requirementIds: [allReqIds[2] ?? "REQ-001"],
+          fileWhitelist: ["src/components/CaseStudyView.tsx"],
+          verificationGates: ["Case study view test passes"]
+        },
+        {
+          id: "TASK-004",
+          title: "OWASP Security Hardening & Tests",
+          description: "Security headers, schema validation, and E2E tests.",
+          stage: "verification",
+          dependsOn: ["TASK-003"],
+          requirementIds: allReqIds,
+          fileWhitelist: ["src/security/headers.ts", "tests/security.test.ts"],
+          verificationGates: ["OWASP security tests pass"]
+        }
+      ]
+    });
+    expect(validDecomposed.waves).toHaveLength(4);
+    expect(validDecomposed.tasksMarkdown).toContain("## Vertical-Slice Milestones");
+  });
 });

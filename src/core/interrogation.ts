@@ -3,13 +3,21 @@ import { sha256CanonicalJson } from "./canonical-json.js";
 import {
   InterrogateContractSchema,
   SHA256_HEX_REGEX,
+  VisualArchetypeSchema,
   type DecodeDomain,
   type InterrogateContract,
   type ProjectState,
-  type ProjectTrack
+  type ProjectTrack,
+  type VisualArchetype
 } from "./contracts.js";
 import { RoleIdSchema, type RoleId, type RolePanelResult } from "./roles.js";
 import { sanitizeExternalText } from "./sanitize.js";
+import {
+  hasRealUserContent,
+  hasUiContentOrExplicitPlaceholder,
+  isBestDefaultsRequest,
+  isWebUiProject
+} from "./web-craft.js";
 
 export const QUESTION_ID_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -159,6 +167,12 @@ export interface MergedInterrogationResult {
   readonly readyForBlueprint: boolean;
 }
 
+export interface ValidateInterrogationOptions {
+  readonly usePlaceholderCopy?: boolean | undefined;
+  readonly useBestDefaults?: boolean | undefined;
+  readonly isWebUi?: boolean | undefined;
+}
+
 const FORBIDDEN_PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_ANSWER_TEXT_LENGTH = 600;
 
@@ -166,6 +180,12 @@ const ROUND_THEMES: Record<1 | 2 | 3, string> = {
   1: "Core Scope, Architecture & Target Constraints",
   2: "Failure Modes, Security Boundaries & Data/Compat Contracts",
   3: "Operational Budgets, Testing & Delivery Acceptance"
+};
+
+const WEB_UI_ROUND_THEMES: Record<1 | 2 | 3, string> = {
+  1: "Visual Archetype, Visitor Outcome & Real Content",
+  2: "Motion Choreography, Interactive Proof & Safety Guardrails",
+  3: "Case-Study Depth, Bespoke Assets & Launch Readiness"
 };
 
 function pickPanelRole(panel: RolePanelResult, preferred: readonly RoleId[]): RoleId {
@@ -218,17 +238,17 @@ function getDomainRound1Question(
   switch (domain) {
     case "web_app":
       return {
-        id: "web-rendering-model",
+        id: "visual-archetype",
         roleId: pickPanelRole(panel, ["web-systems-architect"]),
-        domainTag: "architecture",
-        title: clampTitle("Rendering & Session Boundary"),
+        domainTag: "visual-archetype",
+        title: clampTitle("Visual Archetype & Experience Style"),
         prompt: clampPrompt(
-          `For ${platformSummary}, specify the SSR vs CSR split and session boundary model.`
+          "Pick the visual direction for your site: product-stage (Apple/Linear dark glass + pinned scroll), editorial-studio (high-contrast asymmetric storytelling), or interactive-engineering-lab (live node/system explorer)."
         ),
         type: "enum",
         required: true,
-        options: ["ssr-with-http-cookies", "spa-with-bff-proxy", "static-edge-api"],
-        defaultValue: "ssr-with-http-cookies"
+        options: ["product-stage", "editorial-studio", "interactive-engineering-lab"],
+        defaultValue: "product-stage"
       };
     case "mobile_app":
       return {
@@ -345,8 +365,78 @@ function buildRound1Questions(
   platformSummary: string,
   researchSummary: string
 ): InterrogationQuestion[] {
-  const domainQuestion = getDomainRound1Question(state.decode.domain, panel, platformSummary);
   const goalPreview = sanitizeExternalText(state.decode.goal, 80);
+
+  if (isWebUiProject(state)) {
+    const archetypeQuestion =
+      state.decode.domain === "web_app"
+        ? getDomainRound1Question("web_app", panel, platformSummary)
+        : {
+            id: "visual-archetype",
+            roleId: pickPanelRole(panel, ["web-systems-architect"]),
+            domainTag: "visual-archetype",
+            title: clampTitle("Visual Archetype & Experience Style"),
+            prompt: clampPrompt(
+              "Pick the visual direction for your site: product-stage (Apple/Linear dark glass + pinned scroll), editorial-studio (high-contrast asymmetric storytelling), or interactive-engineering-lab (live node/system explorer)."
+            ),
+            type: "enum" as const,
+            required: true,
+            options: ["product-stage", "editorial-studio", "interactive-engineering-lab"],
+            defaultValue: "product-stage"
+          };
+
+    return [
+      archetypeQuestion,
+      {
+        id: "primary-scope-non-goals",
+        roleId: pickPanelRole(panel, ["web-systems-architect", "library-contract-architect"]),
+        domainTag: "scope",
+        title: clampTitle("Visitor Outcome & Boundaries"),
+        prompt: clampPrompt(
+          `For "${goalPreview}", describe the main visitor outcome, featured sections, and anything intentionally left out.`
+        ),
+        type: "string",
+        required: true
+      },
+      {
+        id: "content-brand-projects-contact",
+        roleId: pickPanelRole(panel, ["web-systems-architect"]),
+        domainTag: "real-content",
+        title: clampTitle("Real Content: Name, Projects & Contact"),
+        prompt: clampPrompt(
+          "Share your real name/brand, featured projects or offerings, and contact destination (email or URL), or leave blank if opting into placeholder copy."
+        ),
+        type: "string",
+        required: false
+      },
+      {
+        id: "use-placeholder-copy",
+        roleId: pickPanelRole(panel, ["adversarial-qa-lead", "web-systems-architect"]),
+        domainTag: "placeholder-opt-in",
+        title: clampTitle("Explicit Placeholder Copy Opt-In"),
+        prompt: clampPrompt(
+          "Set true only if you explicitly want placeholder copy instead of providing your real name, projects, and contact destination."
+        ),
+        type: "boolean",
+        required: false
+      },
+      {
+        id: "craft-and-security-defaults",
+        roleId: pickPanelRole(panel, ["supply-chain-appsec-auditor", "web-systems-architect"]),
+        domainTag: "craft-security-defaults",
+        title: clampTitle("Craft & Security Baseline"),
+        prompt: clampPrompt(
+          "Confirm quality and protection level (choose high-craft-strict-security or best-defaults to lock motion craft and OWASP hardening)."
+        ),
+        type: "enum",
+        required: false,
+        options: ["high-craft-strict-security", "best-defaults"],
+        defaultValue: "high-craft-strict-security"
+      }
+    ];
+  }
+
+  const domainQuestion = getDomainRound1Question(state.decode.domain, panel, platformSummary);
 
   return [
     domainQuestion,
@@ -393,6 +483,64 @@ function buildRound2Questions(
   platformSummary: string,
   researchSummary: string
 ): InterrogationQuestion[] {
+  if (isWebUiProject(state)) {
+    return [
+      {
+        id: "motion-and-scroll-feel",
+        roleId: pickPanelRole(panel, ["web-systems-architect"]),
+        domainTag: "motion-choreography",
+        title: clampTitle("Motion Rhythm & Scroll Storytelling"),
+        prompt: clampPrompt(
+          `How should visitors experience movement as they scroll and interact on ${platformSummary}?`
+        ),
+        type: "enum",
+        required: true,
+        options: [
+          "cinematic-pinned-chapters",
+          "crisp-editorial-reveals",
+          "live-interactive-canvas"
+        ],
+        defaultValue: "cinematic-pinned-chapters"
+      },
+      {
+        id: "contact-and-lead-safety",
+        roleId: pickPanelRole(panel, ["supply-chain-appsec-auditor", "web-systems-architect"]),
+        domainTag: "inquiry-protection",
+        title: clampTitle("Visitor Inquiry & Spam Protection"),
+        prompt: clampPrompt(
+          "How should visitor forms or contact actions handle incomplete submissions and automated spam?"
+        ),
+        type: "enum",
+        required: true,
+        options: ["validated-protected-inquiry", "direct-mailto-and-links", "best-defaults"],
+        defaultValue: "validated-protected-inquiry"
+      },
+      {
+        id: "accessibility-and-device-craft",
+        roleId: pickPanelRole(panel, ["web-systems-architect", "adversarial-qa-lead"]),
+        domainTag: "accessibility",
+        title: clampTitle("Mobile, Keyboard & Reduced-Motion Needs"),
+        prompt: clampPrompt(
+          `Describe mobile layout priorities, keyboard navigation expectations, or reduced-motion needs on ${platformSummary} (or reply 'best defaults').`
+        ),
+        type: "string",
+        required: true
+      },
+      {
+        id: "external-links-and-embeds",
+        roleId: pickPanelRole(panel, ["supply-chain-appsec-auditor"]),
+        domainTag: "owasp-hardening",
+        title: clampTitle("Strict Link, Header & Input Safety Guardrails"),
+        prompt: clampPrompt(
+          "Automatically lock strict browser security headers, safe external links, and server-side input checks?"
+        ),
+        type: "boolean",
+        required: true,
+        defaultValue: true
+      }
+    ];
+  }
+
   const isModOrGame = state.decode.domain === "game_mod" || state.decode.domain === "game";
   return [
     {
@@ -452,6 +600,62 @@ function buildRound3Questions(
   panel: RolePanelResult,
   platformSummary: string
 ): InterrogationQuestion[] {
+  if (isWebUiProject(state)) {
+    return [
+      {
+        id: "featured-proof-depth",
+        roleId: pickPanelRole(panel, ["web-systems-architect"]),
+        domainTag: "case-study-depth",
+        title: clampTitle("Featured Work & Deep View Expectations"),
+        prompt: clampPrompt(
+          "What deeper proof should visitors see when opening a featured project or interactive view (or reply 'best defaults')?"
+        ),
+        type: "string",
+        required: true
+      },
+      {
+        id: "visual-asset-direction",
+        roleId: pickPanelRole(panel, ["web-systems-architect"]),
+        domainTag: "visual-assets",
+        title: clampTitle("Bespoke Visual Assets Plan"),
+        prompt: clampPrompt(
+          "Select the bespoke visual asset format (banning cliché 2D floating-dot particle loops)."
+        ),
+        type: "enum",
+        required: true,
+        options: [
+          "custom-svg-and-motion-sequences",
+          "scroll-frame-sequences-and-diagrams",
+          "interactive-lottie-and-vectors"
+        ],
+        defaultValue: "custom-svg-and-motion-sequences"
+      },
+      {
+        id: "offline-deterministic-tests",
+        roleId: pickPanelRole(panel, ["adversarial-qa-lead"]),
+        domainTag: "verification",
+        title: clampTitle("Automated Pre-Launch Quality & Security Checks"),
+        prompt: clampPrompt(
+          "Require automated layout, security header, link safety, and regression checks before launch sign-off?"
+        ),
+        type: "boolean",
+        required: true,
+        defaultValue: true
+      },
+      {
+        id: "acceptance-signoff-criteria",
+        roleId: pickPanelRole(panel, ["adversarial-qa-lead", "web-systems-architect"]),
+        domainTag: "acceptance",
+        title: clampTitle("Launch Sign-Off Criteria"),
+        prompt: clampPrompt(
+          "Specify what must be verified before the site ships (or reply 'best defaults')."
+        ),
+        type: "string",
+        required: true
+      }
+    ];
+  }
+
   return [
     {
       id: "performance-latency-budget",
@@ -535,7 +739,9 @@ export function generateInterrogationRound(
 
   const platformSummary = formatPlatformSummary(state);
   const researchSummary = formatResearchContext(state);
-  const theme = ROUND_THEMES[targetRound];
+  const theme = isWebUiProject(state)
+    ? WEB_UI_ROUND_THEMES[targetRound]
+    : ROUND_THEMES[targetRound];
 
   let questions: InterrogationQuestion[];
   switch (targetRound) {
@@ -612,6 +818,66 @@ export function buildElicitationFormSchema(round: InterrogationRound): Elicitati
   };
 }
 
+const HIGH_CRAFT_STRING_DEFAULTS: Readonly<Record<string, string>> = {
+  "accessibility-and-device-craft":
+    "Full keyboard navigation, visible focus rings, responsive mobile/desktop parity, and prefers-reduced-motion support.",
+  "featured-proof-depth":
+    "Deep multi-milestone case-study and interactive detail views with bespoke public/ SVG, Lottie, or WebP scroll sequences.",
+  "acceptance-signoff-criteria":
+    "Pass strict typecheck, production build, OWASP security headers and input validation checks, zero horizontal overflow, and deterministic offline tests.",
+  "untrusted-input-sanitization":
+    "Strict Zod schema validation and context-aware output sanitization on all untrusted external inputs.",
+  "data-schema-compat":
+    "Versioned strict JSON schema contracts preserving backward compatibility with zero breaking migrations.",
+  "save-packet-compat":
+    "Versioned deterministic save/packet schemas validated server-side with strict bounds.",
+  "performance-latency-budget":
+    "Sub-100ms interactive input response, bounded asset budgets, and zero render-blocking layout shifts."
+};
+
+/**
+ * Generates High-Craft & Top-Grade Security default answers for a round when a user requests
+ * "best defaults" or provides minimal input (never bare-minimum starter templates).
+ */
+export function buildBestDefaultAnswersForRound(
+  state: ProjectState,
+  round: InterrogationRound,
+  options?: { readonly usePlaceholderCopy?: boolean | undefined }
+): Record<string, string | boolean> {
+  const goalPreview = sanitizeExternalText(state.decode.goal, 120);
+  const defaults: Record<string, string | boolean> = {};
+
+  for (const question of round.questions) {
+    if (question.id === "use-placeholder-copy") {
+      if (options?.usePlaceholderCopy !== undefined) {
+        defaults[question.id] = options.usePlaceholderCopy;
+      }
+      continue;
+    }
+    if (question.id === "content-brand-projects-contact") {
+      continue;
+    }
+    if (question.type === "boolean") {
+      defaults[question.id] = question.defaultValue ?? true;
+      continue;
+    }
+    if (question.type === "enum") {
+      defaults[question.id] = question.defaultValue ?? question.options?.[0] ?? "best-defaults";
+      continue;
+    }
+    if (question.id === "primary-scope-non-goals") {
+      defaults[question.id] =
+        `High-craft multi-section experience for "${goalPreview}" with bespoke public/ visuals and strict OWASP security; excluding shallow single-scroll stubs and 2D floating-dot particle loops.`;
+      continue;
+    }
+    defaults[question.id] =
+      HIGH_CRAFT_STRING_DEFAULTS[question.id] ??
+      `High-craft strict security defaults locked for ${question.title}.`;
+  }
+
+  return defaults;
+}
+
 /**
  * Validates, sanitizes (F-01), and merges untrusted round answers into an InterrogateContract.
  * Rejects prototype-pollution keys, unknown answer keys, missing required answers, and invalid enum values.
@@ -620,7 +886,8 @@ export function validateAndMergeInterrogationAnswers(
   existing: InterrogateContract | undefined,
   round: InterrogationRound,
   rawAnswers: Record<string, unknown>,
-  track: ProjectTrack = "standard"
+  track: ProjectTrack = "standard",
+  options?: ValidateInterrogationOptions
 ): MergedInterrogationResult {
   if (typeof rawAnswers !== "object" || rawAnswers === null || Array.isArray(rawAnswers)) {
     throw new InterrogationError("INVALID_ANSWERS", "Answers payload must be a flat JSON object.");
@@ -736,21 +1003,99 @@ export function validateAndMergeInterrogationAnswers(
   const newRequirements = Object.entries(sanitizedAnswers).map(
     ([qId, val]) => `${roundPrefix}${qId}] ${String(val)}`
   );
+
+  const detectedBestDefaults =
+    options?.useBestDefaults === true ||
+    Object.entries(sanitizedAnswers).some(([qId, val]) => {
+      if (qId === "craft-and-security-defaults" && typeof val === "string") {
+        return val === "high-craft-strict-security" || val === "best-defaults";
+      }
+      return typeof val === "string" && isBestDefaultsRequest(val);
+    });
+
+  const highCraftSecurityDefaultsLocked =
+    detectedBestDefaults || existing?.highCraftSecurityDefaultsLocked === true;
+
+  if (
+    detectedBestDefaults &&
+    !newRequirements.some((req) => req.includes(":high-craft-security-defaults]"))
+  ) {
+    newRequirements.push(
+      `${roundPrefix}high-craft-security-defaults] High-Craft & Top-Grade Security Defaults locked (Product Stage / motion choreography / bespoke public/ assets / OWASP hardening)`
+    );
+  }
+
+  let visualArchetype: VisualArchetype | undefined = existing?.visualArchetype;
+  const rawArchetype = sanitizedAnswers["visual-archetype"];
+  if (typeof rawArchetype === "string") {
+    const parsedArchetype = VisualArchetypeSchema.safeParse(rawArchetype);
+    if (parsedArchetype.success) {
+      visualArchetype = parsedArchetype.data;
+    }
+  }
+
+  let usePlaceholderCopy: boolean | undefined = existing?.usePlaceholderCopy;
+  if (typeof sanitizedAnswers["use-placeholder-copy"] === "boolean") {
+    usePlaceholderCopy = sanitizedAnswers["use-placeholder-copy"];
+  }
+  if (options?.usePlaceholderCopy !== undefined) {
+    usePlaceholderCopy = options.usePlaceholderCopy;
+    if (
+      options.usePlaceholderCopy &&
+      !newRequirements.some((req) => req.includes(":use-placeholder-copy]"))
+    ) {
+      newRequirements.push(`${roundPrefix}use-placeholder-copy] true`);
+    }
+  }
+
+  let contentVerified: boolean | undefined = existing?.contentVerified;
+  const rawContent = sanitizedAnswers["content-brand-projects-contact"];
+  if (typeof rawContent === "string") {
+    contentVerified = hasRealUserContent(rawContent);
+  }
+
   const lockedRequirements = [...preservedRequirements, ...newRequirements];
 
   const updatedContract = InterrogateContractSchema.parse({
     rounds: mergedRounds,
     lockedRequirements,
-    userConfirmed: true
+    userConfirmed: true,
+    ...(visualArchetype !== undefined ? { visualArchetype } : {}),
+    ...(usePlaceholderCopy !== undefined ? { usePlaceholderCopy } : {}),
+    ...(contentVerified !== undefined ? { contentVerified } : {}),
+    ...(highCraftSecurityDefaultsLocked ? { highCraftSecurityDefaultsLocked: true } : {})
   });
 
+  const isWebUi =
+    options?.isWebUi === true ||
+    existing?.visualArchetype !== undefined ||
+    round.questions.some(
+      (q) =>
+        q.id === "visual-archetype" ||
+        q.id === "motion-and-scroll-feel" ||
+        q.id === "featured-proof-depth"
+    );
+
+  const contentGateSatisfied =
+    !isWebUi ||
+    hasUiContentOrExplicitPlaceholder({
+      decode: {
+        goal: "web-ui",
+        domain: "web_app",
+        targetPlatforms: ["web"],
+        stackCandidates: []
+      },
+      interrogate: updatedContract
+    });
+
   const completedRoundNumbers = new Set(updatedContract.rounds.map((r) => r.round));
-  const readyForBlueprint =
+  const roundsCompleted =
     track === "quick"
       ? completedRoundNumbers.has(1)
       : completedRoundNumbers.has(1) &&
         completedRoundNumbers.has(2) &&
         completedRoundNumbers.has(3);
+  const readyForBlueprint = roundsCompleted && contentGateSatisfied;
 
   return {
     sanitizedAnswers,

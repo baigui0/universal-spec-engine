@@ -1283,4 +1283,342 @@ describe("runCdpUiProbe (mocked loopback CDP WebSocket server)", () => {
       await server.close();
     }
   });
+
+  it("passes deep craftAudit with font readiness, >=2.0x h1 scale, scroll choreography delta, reduced-motion safety, media, and OWASP headers", async () => {
+    const emulationCalls: Array<Record<string, unknown>> = [];
+    const server = await startMockCdpServer((req, emit) => {
+      if (req.method === "Page.navigate") {
+        emit("Network.responseReceived", {
+          requestId: "doc-1",
+          type: "Document",
+          response: {
+            url: "http://127.0.0.1:3000/",
+            status: 200,
+            headers: {
+              "X-Content-Type-Options": "nosniff",
+              "Referrer-Policy": "strict-origin-when-cross-origin",
+              "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'"
+            }
+          }
+        });
+        return { frameId: "frame-1" };
+      }
+      if (req.method === "Emulation.setEmulatedMedia") {
+        emulationCalls.push(req.params);
+        return {};
+      }
+      if (req.method === "Runtime.evaluate") {
+        const expr = String(req.params["expression"] ?? "");
+        if (expr.includes("readyState")) {
+          return {
+            result: {
+              value: {
+                readyState: "complete",
+                href: "http://127.0.0.1:3000/",
+                textLength: 420,
+                visibleElementCount: 8,
+                scrollWidth: 1280,
+                innerWidth: 1280,
+                errorOverlayText: null
+              }
+            }
+          };
+        }
+        if (expr.includes("document.fonts")) {
+          return {
+            result: {
+              value: {
+                fontsStatus: "loaded",
+                h1FontSizePx: 64,
+                bodyFontSizePx: 16,
+                visibleImgCount: 2,
+                brokenImgSrcs: []
+              }
+            }
+          };
+        }
+        if (expr.includes("scrollHeight") && expr.includes("0.85")) {
+          return {
+            result: {
+              value: {
+                scrollHeight: 2800,
+                innerHeight: 800,
+                steps: [
+                  { targetRatio: 0.25, scrollY: 700, changedElementsCount: 2 },
+                  { targetRatio: 0.5, scrollY: 1400, changedElementsCount: 3 },
+                  { targetRatio: 0.85, scrollY: 2380, changedElementsCount: 2 }
+                ],
+                totalDeltaElements: 7
+              }
+            }
+          };
+        }
+        if (expr.includes("stuckElementSelectors")) {
+          return {
+            result: {
+              value: {
+                stuckHiddenCount: 0,
+                stuckElementSelectors: []
+              }
+            }
+          };
+        }
+      }
+      return {};
+    });
+
+    try {
+      const result = await runCdpUiProbe({
+        url: "http://127.0.0.1:3000",
+        interactiveSmoke: false,
+        craftAudit: true,
+        launchBrowser: async ({ tempUserDataDir }) => ({
+          devToolsBaseUrl: server.baseUrl,
+          tempUserDataDir
+        })
+      });
+
+      expect(result.status).toBe("PASS");
+      const route = result.routes[0];
+      expect(route?.findings).toEqual([]);
+      expect(route?.craftTelemetry).toMatchObject({
+        enabled: true,
+        fontsLoaded: true,
+        headingScaleRatio: 4,
+        typographyHierarchyPassed: true,
+        sufficientScrollDepth: true,
+        totalScrollDeltaElements: 7,
+        hasScrollProgression: true,
+        reducedMotionEmulated: true,
+        reducedMotionStuckCount: 0,
+        reducedMotionPassed: true,
+        visibleImgCount: 2,
+        brokenImgCount: 0,
+        mediaPassed: true
+      });
+      expect(route?.securityHeaders).toMatchObject({
+        xContentTypeOptions: "nosniff",
+        referrerPolicy: "strict-origin-when-cross-origin",
+        hasFrameProtection: true,
+        missingHeaders: [],
+        headerSource: "cdp"
+      });
+      expect(emulationCalls).toEqual([
+        { features: [{ name: "prefers-reduced-motion", value: "reduce" }] },
+        { features: [] }
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("fails when elements remain stuck at opacity: 0 under prefers-reduced-motion: reduce", async () => {
+    const server = await startMockCdpServer((req, emit) => {
+      if (req.method === "Page.navigate") {
+        emit("Network.responseReceived", {
+          requestId: "doc-1",
+          type: "Document",
+          response: {
+            url: "http://127.0.0.1:3000/",
+            status: 200,
+            headers: {
+              "x-content-type-options": "nosniff",
+              "referrer-policy": "no-referrer",
+              "content-security-policy": "default-src 'self'",
+              "x-frame-options": "DENY"
+            }
+          }
+        });
+        return { frameId: "frame-1" };
+      }
+      if (req.method === "Runtime.evaluate") {
+        const expr = String(req.params["expression"] ?? "");
+        if (expr.includes("readyState")) {
+          return {
+            result: {
+              value: {
+                readyState: "complete",
+                href: "http://127.0.0.1:3000/",
+                textLength: 300,
+                visibleElementCount: 4,
+                scrollWidth: 1280,
+                innerWidth: 1280,
+                errorOverlayText: null
+              }
+            }
+          };
+        }
+        if (expr.includes("document.fonts")) {
+          return {
+            result: {
+              value: {
+                fontsStatus: "loaded",
+                h1FontSizePx: 48,
+                bodyFontSizePx: 16,
+                visibleImgCount: 1,
+                brokenImgSrcs: []
+              }
+            }
+          };
+        }
+        if (expr.includes("scrollHeight") && expr.includes("0.85")) {
+          return {
+            result: {
+              value: {
+                scrollHeight: 2400,
+                innerHeight: 800,
+                steps: [
+                  { targetRatio: 0.25, scrollY: 600, changedElementsCount: 1 },
+                  { targetRatio: 0.5, scrollY: 1200, changedElementsCount: 1 },
+                  { targetRatio: 0.85, scrollY: 2040, changedElementsCount: 1 }
+                ],
+                totalDeltaElements: 3
+              }
+            }
+          };
+        }
+        if (expr.includes("stuckElementSelectors")) {
+          return {
+            result: {
+              value: {
+                stuckHiddenCount: 2,
+                stuckElementSelectors: ["section#hero.fade-in", "h1.reveal"]
+              }
+            }
+          };
+        }
+      }
+      return {};
+    });
+
+    try {
+      const result = await runCdpUiProbe({
+        url: "http://127.0.0.1:3000",
+        interactiveSmoke: false,
+        craftAudit: true,
+        launchBrowser: async ({ tempUserDataDir }) => ({
+          devToolsBaseUrl: server.baseUrl,
+          tempUserDataDir
+        })
+      });
+
+      expect(result.status).toBe("FAIL");
+      const route = result.routes[0];
+      expect(route?.craftTelemetry?.reducedMotionPassed).toBe(false);
+      expect(route?.craftTelemetry?.reducedMotionStuckCount).toBe(2);
+      expect(route?.findings.some((f) => f.code === "REDUCED_MOTION_STUCK_HIDDEN")).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rejects shallow static pages, zero scroll choreography, weak typography, broken images, and missing OWASP headers", async () => {
+    const server = await startMockCdpServer((req, emit) => {
+      if (req.method === "Page.navigate") {
+        emit("Network.responseReceived", {
+          requestId: "doc-1",
+          type: "Document",
+          response: {
+            url: "http://127.0.0.1:3000/",
+            status: 200,
+            headers: {
+              "content-type": "text/html"
+            }
+          }
+        });
+        return { frameId: "frame-1" };
+      }
+      if (req.method === "Runtime.evaluate") {
+        const expr = String(req.params["expression"] ?? "");
+        if (expr.includes("readyState")) {
+          return {
+            result: {
+              value: {
+                readyState: "complete",
+                href: "http://127.0.0.1:3000/",
+                textLength: 100,
+                visibleElementCount: 2,
+                scrollWidth: 1280,
+                innerWidth: 1280,
+                errorOverlayText: null
+              }
+            }
+          };
+        }
+        if (expr.includes("document.fonts")) {
+          return {
+            result: {
+              value: {
+                fontsStatus: "loading",
+                h1FontSizePx: 20,
+                bodyFontSizePx: 16,
+                visibleImgCount: 1,
+                brokenImgSrcs: ["/assets/broken-hero.webp"]
+              }
+            }
+          };
+        }
+        if (expr.includes("scrollHeight") && expr.includes("0.85")) {
+          return {
+            result: {
+              value: {
+                scrollHeight: 900,
+                innerHeight: 800,
+                steps: [
+                  { targetRatio: 0.25, scrollY: 100, changedElementsCount: 0 },
+                  { targetRatio: 0.5, scrollY: 100, changedElementsCount: 0 },
+                  { targetRatio: 0.85, scrollY: 100, changedElementsCount: 0 }
+                ],
+                totalDeltaElements: 0
+              }
+            }
+          };
+        }
+        if (expr.includes("stuckElementSelectors")) {
+          return {
+            result: {
+              value: {
+                stuckHiddenCount: 0,
+                stuckElementSelectors: []
+              }
+            }
+          };
+        }
+      }
+      return {};
+    });
+
+    try {
+      const result = await runCdpUiProbe({
+        url: "http://127.0.0.1:3000",
+        interactiveSmoke: false,
+        craftAudit: true,
+        launchBrowser: async ({ tempUserDataDir }) => ({
+          devToolsBaseUrl: server.baseUrl,
+          tempUserDataDir
+        })
+      });
+
+      expect(result.status).toBe("FAIL");
+      const codes = result.routes[0]?.findings.map((f) => f.code) ?? [];
+      expect(codes).toEqual(
+        expect.arrayContaining([
+          "FONTS_NOT_LOADED",
+          "TYPOGRAPHY_HIERARCHY_WEAK",
+          "SHALLOW_STATIC_PAGE",
+          "ZERO_SCROLL_CHOREOGRAPHY",
+          "BROKEN_IMAGE_MEDIA",
+          "SECURITY_HEADER_MISSING"
+        ])
+      );
+      expect(result.routes[0]?.securityHeaders?.missingHeaders).toEqual([
+        "X-Content-Type-Options: nosniff",
+        "Referrer-Policy",
+        "Content-Security-Policy",
+        "X-Frame-Options or CSP frame-ancestors"
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
 });

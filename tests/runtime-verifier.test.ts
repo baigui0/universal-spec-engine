@@ -518,4 +518,242 @@ describe("runtime-verifier modes & determinism", () => {
     expect(res.blockingFailures.some((f) => f.includes("external redirect"))).toBe(true);
     expect(res.blockingFailures.some((f) => f.includes("Blocked unsafe route"))).toBe(true);
   });
+
+  it("auto-enables craftAudit from CONSTITUTION.md High-Craft web-ui lock and exposes visualCraftTelemetry + securityHeadersAudit", async () => {
+    const ws = makeTempWorkspace({
+      "package.json": JSON.stringify({
+        name: "high-craft-site",
+        dependencies: { next: "^15.1.0", react: "^19.0.0", gsap: "^3.12.7" },
+        scripts: { build: "next build", start: "next start" }
+      }),
+      "CONSTITUTION.md": [
+        "# Project Constitution",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        "| Domain | `web_app` |",
+        "| Craft Tier | `high-craft` |",
+        "| Visual Archetype | `product-stage` |"
+      ].join("\n")
+    });
+
+    let capturedCraftAudit: boolean | undefined;
+    let capturedSecAudit: boolean | undefined;
+
+    const passRes = await verifyRuntimeExecution(
+      {
+        workspacePath: ws,
+        mode: "web-ui",
+        serverUrl: "http://127.0.0.1:4300",
+        skipBuild: true,
+        skipTests: true
+      },
+      {
+        fetchFn: async () => ({
+          status: 200,
+          headers: {
+            get: (name: string) => {
+              const map: Record<string, string> = {
+                "x-content-type-options": "nosniff",
+                "referrer-policy": "strict-origin-when-cross-origin",
+                "content-security-policy": "default-src 'self'; frame-ancestors 'none'"
+              };
+              return map[name.toLowerCase()] ?? null;
+            }
+          }
+        }),
+        discoverBrowser: () => ({
+          found: true,
+          executablePath: "/usr/bin/chromium",
+          source: "os_standard",
+          browserName: "chromium"
+        }),
+        probeUi: async (opts) => {
+          capturedCraftAudit = opts.craftAudit;
+          capturedSecAudit = opts.securityHeaderAudit;
+          return {
+            status: "PASS",
+            baseUrl: opts.url,
+            browser: {
+              executablePath: "/usr/bin/chromium",
+              source: "os_standard",
+              browserName: "chromium"
+            },
+            routes: [
+              {
+                route: "/",
+                url: `${opts.url}/`,
+                finalUrl: `${opts.url}/`,
+                status: "PASS",
+                documentStatus: 200,
+                hydrated: true,
+                blankDom: false,
+                horizontalOverflow: false,
+                frameworkErrorOverlay: null,
+                externalRedirectUrl: null,
+                consoleErrors: [],
+                runtimeExceptions: [],
+                failedAssets: [],
+                serverErrors: [],
+                ignoredAuthOrFavicon: [],
+                interactiveSmoke: {
+                  enabled: true,
+                  clickedCount: 1,
+                  clickedLabels: ["Explore"],
+                  skippedControls: [],
+                  popupsClosed: 0
+                },
+                securityHeaders: {
+                  xContentTypeOptions: "nosniff",
+                  referrerPolicy: "strict-origin-when-cross-origin",
+                  contentSecurityPolicy: "default-src 'self'; frame-ancestors 'none'",
+                  xFrameOptions: null,
+                  hasFrameProtection: true,
+                  missingHeaders: [],
+                  headerSource: "cdp"
+                },
+                craftTelemetry: {
+                  enabled: true,
+                  fontsStatus: "loaded",
+                  fontsLoaded: true,
+                  h1FontSizePx: 56,
+                  bodyFontSizePx: 16,
+                  headingScaleRatio: 3.5,
+                  typographyHierarchyPassed: true,
+                  scrollHeight: 2600,
+                  innerHeight: 800,
+                  sufficientScrollDepth: true,
+                  scrollSteps: [
+                    { targetRatio: 0.25, scrollY: 650, changedElementsCount: 2 },
+                    { targetRatio: 0.5, scrollY: 1300, changedElementsCount: 2 },
+                    { targetRatio: 0.85, scrollY: 2210, changedElementsCount: 1 }
+                  ],
+                  totalScrollDeltaElements: 5,
+                  hasScrollProgression: true,
+                  reducedMotionEmulated: true,
+                  reducedMotionStuckCount: 0,
+                  reducedMotionStuckSelectors: [],
+                  reducedMotionPassed: true,
+                  visibleImgCount: 3,
+                  brokenImgCount: 0,
+                  brokenImgSrcs: [],
+                  mediaPassed: true
+                },
+                findings: [],
+                durationMs: 42
+              }
+            ]
+          };
+        }
+      }
+    );
+
+    expect(capturedCraftAudit).toBe(true);
+    expect(capturedSecAudit).toBe(true);
+    expect(passRes.verdict).toBe("PASS");
+    expect(passRes.visualCraftTelemetry).toMatchObject({
+      enabled: true,
+      craftTier: "high-craft",
+      passed: true
+    });
+    expect(passRes.securityHeadersAudit).toMatchObject({
+      enforced: true,
+      passed: true
+    });
+  });
+
+  it("prevents false blocks on functional/minimal CONSTITUTION.md tiers while enforcing OWASP headers on functional", async () => {
+    const functionalWs = makeTempWorkspace({
+      "package.json": JSON.stringify({
+        name: "saas-dashboard",
+        dependencies: { next: "^15.1.0", react: "^19.0.0" },
+        scripts: { start: "next start" }
+      }),
+      "CONSTITUTION.md": [
+        "# Project Constitution",
+        "| Domain | `web_app` |",
+        "| Craft Tier | `functional` |"
+      ].join("\n")
+    });
+
+    let funcCraftAudit: boolean | undefined;
+    let funcSecAudit: boolean | undefined;
+
+    const missingHeaderFunctional = await verifyRuntimeExecution(
+      {
+        workspacePath: functionalWs,
+        mode: "web-ui",
+        serverUrl: "http://127.0.0.1:4301",
+        skipBuild: true,
+        skipTests: true
+      },
+      {
+        fetchFn: async () => ({ status: 200, headers: { get: () => null } }),
+        discoverBrowser: () => ({
+          found: true,
+          executablePath: "/usr/bin/chromium",
+          source: "os_standard",
+          browserName: "chromium"
+        }),
+        probeUi: async (opts) => {
+          funcCraftAudit = opts.craftAudit;
+          funcSecAudit = opts.securityHeaderAudit;
+          return {
+            status: "FAIL",
+            baseUrl: opts.url,
+            browser: {
+              executablePath: "/usr/bin/chromium",
+              source: "os_standard",
+              browserName: "chromium"
+            },
+            routes: [
+              {
+                route: "/",
+                url: `${opts.url}/`,
+                finalUrl: `${opts.url}/`,
+                status: "FAIL",
+                documentStatus: 200,
+                hydrated: true,
+                blankDom: false,
+                horizontalOverflow: false,
+                frameworkErrorOverlay: null,
+                externalRedirectUrl: null,
+                consoleErrors: [],
+                runtimeExceptions: [],
+                failedAssets: [],
+                serverErrors: [],
+                ignoredAuthOrFavicon: [],
+                interactiveSmoke: {
+                  enabled: true,
+                  clickedCount: 0,
+                  clickedLabels: [],
+                  skippedControls: [],
+                  popupsClosed: 0
+                },
+                findings: [
+                  {
+                    severity: "FAIL",
+                    code: "SECURITY_HEADER_MISSING",
+                    message: "Missing X-Content-Type-Options: nosniff, Referrer-Policy, Content-Security-Policy"
+                  }
+                ],
+                durationMs: 10
+              }
+            ]
+          };
+        }
+      }
+    );
+
+    expect(funcCraftAudit).toBeUndefined();
+    expect(funcSecAudit).toBe(true);
+    expect(missingHeaderFunctional.verdict).toBe("FAIL");
+    expect(missingHeaderFunctional.visualCraftTelemetry).toMatchObject({
+      enabled: false,
+      craftTier: "functional",
+      passed: true
+    });
+    expect(missingHeaderFunctional.securityHeadersAudit?.enforced).toBe(true);
+    expect(missingHeaderFunctional.securityHeadersAudit?.passed).toBe(false);
+  });
 });

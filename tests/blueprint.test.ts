@@ -863,4 +863,188 @@ describe("blueprint compiler (Phase 4A)", () => {
       );
     }
   });
+
+  it("renders Motion Choreography Table, public/ Visual Asset Plan, banned-cliche guards, and Mandatory OWASP Security Constitution for web_app builds", () => {
+    const webProject = makeProjectState({
+      decode: {
+        goal: "Build an interactive engineering showcase portfolio",
+        domain: "web_app",
+        targetPlatforms: ["web", "browser"],
+        stackCandidates: [{ ecosystem: "npm", name: "next", version: "15.1.0" }],
+        track: "standard"
+      },
+      interrogate: {
+        rounds: [
+          { round: 1, questions: ["Archetype?"], answers: ["interactive-engineering-lab"] },
+          { round: 2, questions: ["Motion?"], answers: ["live-interactive-canvas"] },
+          { round: 3, questions: ["Tests?"], answers: ["true"] }
+        ],
+        lockedRequirements: [
+          "[round-1:visual-archetype] interactive-engineering-lab",
+          "[round-1:use-placeholder-copy] true"
+        ],
+        userConfirmed: true,
+        visualArchetype: "interactive-engineering-lab",
+        usePlaceholderCopy: true,
+        highCraftSecurityDefaultsLocked: true
+      }
+    });
+
+    const bp = compileBlueprint({ project: webProject, manifest: makeManifest() });
+
+    expect(bp.visualArchetype).toBe("interactive-engineering-lab");
+    expect(bp.motionChoreography?.length).toBeGreaterThanOrEqual(4);
+    expect(bp.visualAssetPlan?.some((a) => a.path.startsWith("public/"))).toBe(true);
+
+    // SPEC.md structured tables and explicit bans
+    expect(bp.specMarkdown).toContain("## Visual Archetype & Craft Contract");
+    expect(bp.specMarkdown).toContain("Interactive Engineering Lab (`interactive-engineering-lab`)");
+    expect(bp.specMarkdown).toContain("## Motion Choreography Table");
+    expect(bp.specMarkdown).toContain("| Section | Trigger | Mechanism | Interactive State |");
+    expect(bp.specMarkdown).toContain("`mount`");
+    expect(bp.specMarkdown).toContain("`scroll-scrub`");
+    expect(bp.specMarkdown).toContain("`viewport-enter`");
+    expect(bp.specMarkdown).toContain("`pointer-spring`");
+    expect(bp.specMarkdown).toContain("`gsap`");
+    expect(bp.specMarkdown).toContain("`lenis`");
+    expect(bp.specMarkdown).toContain("`motion`");
+    expect(bp.specMarkdown).toContain("`lottie-web`");
+    expect(bp.specMarkdown).toContain("`canvas-sequence`");
+    expect(bp.specMarkdown).toContain("## `public/` Visual Asset Plan");
+    expect(bp.specMarkdown).toContain("2D floating-dot particle loops");
+    expect(bp.specMarkdown).toContain("shallow single-scroll layouts");
+
+    // CONSTITUTION.md Mandatory OWASP & Web Security Constitution
+    expect(bp.constitutionMarkdown).toContain("## Mandatory OWASP & Web Security Constitution");
+    expect(bp.constitutionMarkdown).toContain("Content-Security-Policy");
+    expect(bp.constitutionMarkdown).toContain("X-Content-Type-Options");
+    expect(bp.constitutionMarkdown).toContain("Referrer-Policy");
+    expect(bp.constitutionMarkdown).toContain("rate-limiting and honeypot");
+    expect(bp.constitutionMarkdown).toContain('rel="noopener noreferrer"');
+    expect(bp.constitutionMarkdown).toContain("dangerouslySetInnerHTML");
+    expect(bp.constitutionMarkdown).toContain("NEXT_PUBLIC_*");
+
+    // Reject banned cliché in motionChoreography and unsafe public/ asset paths
+    expectBlueprintError(
+      () =>
+        compileBlueprint({
+          project: webProject,
+          motionChoreography: [
+            {
+              section: "Hero Background",
+              trigger: "mount",
+              mechanism: "canvas-sequence",
+              interactiveState: "2D floating-dot particle loop with tsparticles"
+            }
+          ]
+        }),
+      "BLUEPRINT_INPUT_ERROR"
+    );
+
+    expectBlueprintError(
+      () =>
+        compileBlueprint({
+          project: webProject,
+          visualAssetPlan: [
+            {
+              path: "../secret.svg",
+              kind: "svg",
+              purpose: "Traversal path must fail"
+            }
+          ]
+        }),
+      "BLUEPRINT_INPUT_ERROR"
+    );
+  });
+
+  it("routes craftTier (high-craft | functional | minimal) from user intent + track to prevent false blocks on utility/minimal apps", async () => {
+    const { classifyCraftTier } = await import("../src/core/web-craft.js");
+    const { runStaticCraftAndSecurityGate } = await import("../src/core/static-craft-security-gate.js");
+    const { compileTaskGraph } = await import("../src/core/task-graph.js");
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+
+    const saasProject = makeProjectState({
+      decode: {
+        goal: "Build a SaaS analytics dashboard and admin panel",
+        domain: "web_app",
+        targetPlatforms: ["web"],
+        stackCandidates: [{ ecosystem: "npm", name: "next", version: "15.1.0" }],
+        track: "standard"
+      },
+      interrogate: {
+        rounds: [{ round: 1, questions: ["Scope?"], answers: ["Analytics dashboard"] }],
+        lockedRequirements: ["[round-1:use-placeholder-copy] true"],
+        userConfirmed: true,
+        usePlaceholderCopy: true
+      }
+    });
+    expect(classifyCraftTier(saasProject)).toBe("functional");
+    const saasBp = compileBlueprint({ project: saasProject, manifest: makeManifest() });
+    expect(saasBp.craftTier).toBe("functional");
+    expect(saasBp.motionChoreography).toBeUndefined();
+    expect(saasBp.visualAssetPlan).toBeUndefined();
+    expect(saasBp.owaspSecurityChecklist?.length).toBeGreaterThanOrEqual(5);
+    expect(saasBp.constitutionMarkdown).toContain("| Craft Tier | `functional` |");
+
+    const minimalProject = makeProjectState({
+      decode: {
+        goal: "Build a simple minimal barebones status page",
+        domain: "web_app",
+        targetPlatforms: ["web"],
+        stackCandidates: [{ ecosystem: "npm", name: "vite", version: "6.0.0" }],
+        track: "quick"
+      },
+      interrogate: {
+        rounds: [{ round: 1, questions: ["Scope?"], answers: ["Simple status page"] }],
+        lockedRequirements: ["[round-1:use-placeholder-copy] true"],
+        userConfirmed: true,
+        usePlaceholderCopy: true
+      }
+    });
+    expect(classifyCraftTier(minimalProject)).toBe("minimal");
+    const minBp = compileBlueprint({ project: minimalProject, manifest: makeManifest() });
+    expect(minBp.craftTier).toBe("minimal");
+    expect(minBp.motionChoreography).toBeUndefined();
+    expect(minBp.constitutionMarkdown).toContain("| Craft Tier | `minimal` |");
+
+    // Minimal project accepts a single-pass task without SHALLOW_BUILD_REJECTED
+    const minStateWithBp: ProjectState = { ...minimalProject, currentPhase: "BLUEPRINT", blueprint: minBp };
+    const minGraph = compileTaskGraph({
+      project: minStateWithBp,
+      tasks: [
+        {
+          id: "TASK-001",
+          title: "Implement minimal status page",
+          description: "Render clean status summary.",
+          stage: "implementation",
+          requirementIds: minBp.requirements.map((r) => r.id),
+          fileWhitelist: ["src/App.tsx"],
+          verificationGates: ["npm run build passes"]
+        }
+      ]
+    });
+    expect(minGraph.tasks).toHaveLength(1);
+
+    // Static gate does not block minimal app for missing public/ assets or scroll choreography
+    const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "use-minimal-tier-"));
+    try {
+      fs.mkdirSync(path.join(tmpWs, "src"), { recursive: true });
+      fs.writeFileSync(path.join(tmpWs, "package.json"), JSON.stringify({ name: "min-app", dependencies: { react: "^19.0.0" } }));
+      fs.writeFileSync(path.join(tmpWs, "src", "App.tsx"), "export function App() { return <main><h1>Status OK</h1></main>; }\n");
+      const gate = runStaticCraftAndSecurityGate({
+        project: minStateWithBp,
+        blueprint: minBp,
+        tasks: minGraph.tasks,
+        canonicalRoot: tmpWs,
+        changedFiles: ["src/App.tsx"]
+      });
+      expect(gate.highCraftLocked).toBe(false);
+      expect(gate.requireVisualAssets).toBe(false);
+      expect(gate.findings).toEqual([]);
+    } finally {
+      fs.rmSync(tmpWs, { recursive: true, force: true });
+    }
+  });
 });
