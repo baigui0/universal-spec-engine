@@ -14,7 +14,8 @@ export const PRO_TOOL_NAMES = [
   "pro_research",
   "pro_compile",
   "pro_assets",
-  "pro_verify"
+  "pro_verify",
+  "pro_brain"
 ] as const;
 
 export type ProToolName = (typeof PRO_TOOL_NAMES)[number];
@@ -55,6 +56,12 @@ const PRO_TOOL_DESCRIPTORS: readonly ProToolDescriptor[] = [
     title: "Pro Cloud Verification",
     description:
       "Proxy Layer 2 cloud verification to Universal Spec Engine Pro when USE_PRO_API_KEY is configured."
+  },
+  {
+    name: "pro_brain",
+    title: "Pro Cloud Live Brain",
+    description:
+      "Proxy Layer 2 stateful architect guard and ecosystem router to Universal Spec Engine Pro when USE_PRO_API_KEY is configured."
   }
 ];
 
